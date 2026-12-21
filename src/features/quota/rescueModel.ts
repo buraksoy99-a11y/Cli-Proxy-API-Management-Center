@@ -334,18 +334,23 @@ export function buildRescueModel(
     }
 
     const beyondReset = kind === 'login' || kind === 'blocked';
-    const canUnlock = !beyondReset && locks.some((lock) => lock.clearable);
+    const clearable = !beyondReset && locks.some((lock) => lock.clearable);
+    const owed = note?.kind === 'unlock_owed';
+    // An unfinished reset can be unlocked even if the proxy does not say whether
+    // there is a lock; otherwise nothing could be done for the account.
+    const canUnlock =
+      clearable || owed || (!beyondReset && note !== null && !input.file.cooldownSnapshot?.records);
     const canSpend = !beyondReset && resets.spendable && !input.spendBlocked;
     rows.push({
       ...account,
       kind,
       canUnlock,
       canSpend,
-      ...(note?.kind === 'unlock_owed'
-        ? { primary: canUnlock ? 'unlock' : null, hint: 'only_unlock_left' }
+      ...(owed
+        ? { primary: 'unlock', hint: 'only_unlock_left' }
         : adviceFor(locks, limits, {
             loaded: input.tank.status === 'success',
-            canUnlock,
+            canUnlock: clearable,
             canSpend,
           })),
     });

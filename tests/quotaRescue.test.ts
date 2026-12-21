@@ -236,6 +236,27 @@ describe('rescue model', () => {
     expect(owed).toMatchObject({ canSpend: false, primary: 'unlock', hint: 'only_unlock_left' });
   });
 
+  test('with the lock state unknown, an unfinished reset can still be unlocked', () => {
+    const unknown = (note: SpendNote | null, options = {}) => {
+      const input = claude('a', { grants: 2, blocked: note !== null, note, ...options });
+      input.file.cooldownSnapshot = { receivedAtMs: NOW, records: null } as never;
+      return build([input]).rows[0];
+    };
+    // Closing the message must not take the only way forward with it.
+    expect(unknown({ kind: 'unlock_owed', seen: true })).toMatchObject({
+      canUnlock: true,
+      primary: 'unlock',
+      hint: 'only_unlock_left',
+    });
+    // Nobody knows whether there is a lock, so nothing claims that unlocking is enough.
+    expect(unknown({ kind: 'waiting', spent: false, readableFrom: NOW })).toMatchObject({
+      canUnlock: true,
+      primary: null,
+      hint: null,
+    });
+    expect(unknown(null, { five: 100 })).toMatchObject({ canUnlock: false, primary: 'spend' });
+  });
+
   test('headline, panel and tanks count the same accounts', () => {
     const inputs = [
       claude('fine'),

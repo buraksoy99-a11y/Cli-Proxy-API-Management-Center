@@ -18,7 +18,7 @@ import { useQuotaStore } from '@/stores/useQuotaStore';
 import type { AuthFileItem } from '@/types';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import type { QuotaProviderType } from './providers/types';
-import { spendGuard, type AccountRead } from './spendGuard';
+import { spendGuard, type AccountRead, type SpendClaim } from './spendGuard';
 import {
   messageOf,
   ResetOutcomeUnknownError,
@@ -103,7 +103,8 @@ const FIRST_PHASE: Record<ResetMode, ResetPhase> = {
   check: 'checking',
 };
 
-type SpendResult = { kind: 'spent' } | Extract<ResetOutcome, { kind: 'not_spent' | 'unclear' }>;
+type SpendResult =
+  { kind: 'spent'; id: string } | Extract<ResetOutcome, { kind: 'not_spent' | 'unclear' }>;
 
 async function spendOnce(steps: ResetSteps): Promise<SpendResult> {
   const { recordKey } = steps;
@@ -112,15 +113,27 @@ async function spendOnce(steps: ResetSteps): Promise<SpendResult> {
   if (claim.status === 'no_storage') {
     return { kind: 'not_spent', reason: 'no_storage', message: '' };
   }
-  const { id, previous } = claim;
+  try {
+    return await spendClaimed(steps, claim);
+  } finally {
+    await spendGuard.finish(recordKey, claim.id);
+  }
+}
+
+async function spendClaimed(
+  steps: ResetSteps,
+  { id, previous }: Extract<SpendClaim, { status: 'ok' }>
+): Promise<SpendResult> {
+  const { recordKey } = steps;
   let lostSlot = false;
   // Numbers requested before the spend must not land after it.
   steps.dropReads();
   try {
     await steps.spend({
       requestId: id,
-      assertMaySpend: () => {
-        lostSlot = !steps.isCurrent() || !spendGuard.arm(recordKey, id);
+      assertMaySpend: async () => {
+        const armed = await spendGuard.arm(recordKey, id);
+        lostSlot = !armed || !steps.isCurrent();
         if (lostSlot) throw new Error('Spend cancelled before sending');
       },
     });
@@ -138,7 +151,7 @@ async function spendOnce(steps: ResetSteps): Promise<SpendResult> {
     };
   }
   spendGuard.settleSpent(recordKey, id);
-  return { kind: 'spent' };
+  return { kind: 'spent', id };
 }
 
 async function execute(
@@ -157,6 +170,8 @@ async function execute(
     return { kind: 'checked' };
   }
 
+  // The attempt this unlock belongs to, if any.
+  let attempt = spendGuard.owedUnlock(steps.recordKey);
   if (mode === 'spend') {
     const result = await spendOnce(steps);
     if (!steps.isCurrent()) return { kind: 'stale' };
@@ -164,17 +179,18 @@ async function execute(
       await reread(result.kind === 'not_spent');
       return result;
     }
+    attempt = result.id;
     setPhase('unlocking');
   }
 
-  const spent = mode === 'spend' || spendGuard.owesUnlock(steps.recordKey);
+  const spent = attempt !== null;
   let failure: string | null = null;
   try {
     await steps.unlock();
   } catch (error) {
     failure = messageOf(error);
   }
-  spendGuard.noteUnlock(steps.recordKey, failure);
+  if (attempt !== null) spendGuard.noteUnlock(steps.recordKey, attempt, failure);
   if (!steps.isCurrent()) return { kind: 'stale' };
 
   const [held] = await Promise.all([

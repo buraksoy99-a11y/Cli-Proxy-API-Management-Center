@@ -5,6 +5,7 @@ import { canSpendReset, quotaOf, recordKeyOf, runReset } from '@/features/quota/
 import { resetKeyOf, useResetStore } from '@/features/quota/resetFlow';
 import {
   IN_FLIGHT_MS,
+  UNKNOWN_LOCK_MS,
   isSpendBlocked,
   spendGuard,
   spendNoteOf,
@@ -12,15 +13,18 @@ import {
   type AccountRead,
   type SpendRecord,
 } from '@/features/quota/spendGuard';
+import { spendLease } from '@/features/quota/spendLease';
 import { apiClient } from '@/services/api/client';
 import { useAuthStore, useQuotaStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
+import { installMemoryIndexedDb } from './helpers/memoryIndexedDb';
 import { installMemoryStorage } from './helpers/memoryStorage';
 
 /* A proxy with one Claude account, driven through the real provider code. */
 
 const adapter = QUOTA_ADAPTERS.claude;
 const memory = installMemoryStorage();
+const database = installMemoryIndexedDb();
 const reply = (body: unknown, status = 200) => ({
   status_code: status,
   header: {},
@@ -103,11 +107,14 @@ afterAll(() => {
   restore();
   useAuthStore.setState({ apiBase: '' });
   memory.restore();
+  database.restore();
 });
 
 beforeEach(async () => {
   memory.storage.clear();
   memory.storage.broken = false;
+  database.control.clear();
+  Object.assign(database.control, { broken: false, silent: false });
   useSpendGuard.setState({ records: {} });
   useQuotaStore.getState().clearQuotaCache();
   useAuthStore.setState({ apiBase: 'http://proxy-a' });
@@ -306,6 +313,85 @@ describe('after a confirmed spend', () => {
   });
 });
 
+test('a late unlock from an old session leaves the guard of a newer spend alone', async () => {
+  let answerOld = () => {};
+  const old = new Promise<void>((resolve) => (answerOld = resolve));
+  proxy.unlock = () => old.then(() => ({ status: 'ok', auth_index: file['auth_index'] }));
+  const oldRun = runReset(file, adapter, 'unlock', i18n.t);
+  while (!unlocks) await Bun.sleep(1);
+
+  // Reconnected to the same proxy: same account, same record, new session.
+  useQuotaStore.getState().clearQuotaCache();
+  await readQuota();
+  proxy.unlock = () => Promise.reject(new Error('disk full'));
+  proxy.list = () => listed(null);
+  expect(await spend()).toMatchObject({ kind: 'lock_failed', spent: true });
+  expect(canSpend()).toBe(false);
+
+  answerOld();
+  expect(await oldRun).toEqual({ kind: 'stale' });
+  expect(JSON.parse(memory.storage.getItem(key())!).unlockOwed).toBe(true);
+  expect(canSpend()).toBe(false);
+});
+
+describe('an account whose lock the proxy does not report', () => {
+  /** The attempt and its record, `ms` older than they are. */
+  const age = (ms: number) => {
+    const record = JSON.parse(memory.storage.getItem(key())!) as SpendRecord;
+    const moved = { ...record, readableFrom: record.readableFrom - ms };
+    memory.storage.setItem(key(), JSON.stringify(moved));
+    useSpendGuard.setState({ records: { [key()]: moved } });
+  };
+
+  test('is not kept from spending forever when unlocking never works', async () => {
+    proxy.list = () => listed(null);
+    proxy.unlock = () => Promise.reject(new Error('404 not found'));
+    expect(await spend()).toMatchObject({ kind: 'lock_failed', spent: true });
+    expect(canSpend()).toBe(false);
+    await check();
+    expect(canSpend()).toBe(false);
+
+    age(UNKNOWN_LOCK_MS);
+    // Time alone is no proof; the count has to be read again as well.
+    getQuotaSetter(adapter)((prev) => ({
+      ...prev,
+      [file.name]: { ...prev[file.name], readStartedAt: Date.now() - UNKNOWN_LOCK_MS },
+    }));
+    expect(canSpend()).toBe(false);
+    await check();
+    expect(canSpend()).toBe(true);
+    expect(spends).toHaveLength(1);
+  });
+
+  test('stays guarded that long when the proxy does report the lock', () => {
+    const record: SpendRecord = {
+      id: 'x',
+      state: 'spent',
+      readableFrom: 100,
+      before: 2,
+      unlockOwed: true,
+    };
+    const startedAt = 100 + UNKNOWN_LOCK_MS;
+    const read = (at: number, held: boolean | null): AccountRead => ({
+      startedAt,
+      resetsLeft: 1,
+      lock: { at, held },
+    });
+    expect(isSpendBlocked(record, read(startedAt, true))).toBe(true);
+    expect(isSpendBlocked(record, read(startedAt, null))).toBe(false);
+  });
+
+  test('a record from a clock that ran ahead does not outlast its window', async () => {
+    const ahead = Date.now() + 30 * 24 * 3600_000;
+    const record = { id: 'x', state: 'unclear', readableFrom: ahead, before: 2, unlockOwed: false };
+    memory.storage.setItem(key(), JSON.stringify(record));
+    expect(canSpend()).toBe(false);
+    letTimePass();
+    await check();
+    expect(canSpend()).toBe(true);
+  });
+});
+
 describe('changing the connection', () => {
   const switchProxy = () => {
     useQuotaStore.getState().clearQuotaCache();
@@ -356,6 +442,19 @@ describe('sharing one browser', () => {
     expect(claims.map((claim) => claim.status).sort()).toEqual(['blocked', 'ok']);
   });
 
+  test('a second tab that does not see the first record yet still cannot send', async () => {
+    // A module instance of its own is what another tab has.
+    const otherTab: string = '@/features/quota/spendGuard?second-tab';
+    const { spendGuard: second } = (await import(otherTab)) as { spendGuard: typeof spendGuard };
+    const before = memory.storage.snapshot();
+    const first = spendGuard.claim(key(), free);
+    await Bun.sleep(61);
+    memory.storage.lagging = before;
+    const late = second.claim(key(), free);
+    memory.storage.lagging = null;
+    expect([(await first).status, (await late).status]).toEqual(['ok', 'blocked']);
+  });
+
   test('a tab that lost its slot is stopped right before sending', async () => {
     proxy.profile = () => {
       const other = { id: 'other-tab', state: 'sending', readableFrom: Date.now() + 1000 };
@@ -371,6 +470,34 @@ describe('sharing one browser', () => {
     memory.storage.broken = true;
     expect(await spend()).toMatchObject({ kind: 'not_spent', reason: 'no_storage' });
     expect(spends).toEqual([]);
+  });
+
+  test('without a way to exclude other tabs nothing is sent', async () => {
+    for (const fault of ['broken', 'silent'] as const) {
+      Object.assign(database.control, { broken: false, silent: false, [fault]: true });
+      expect(await spend()).toMatchObject({ kind: 'not_spent', reason: 'no_storage' });
+      expect(memory.storage.getItem(key())).toBeNull();
+    }
+    expect(spends).toEqual([]);
+    // Nothing is left behind: once the browser cooperates, spending works.
+    Object.assign(database.control, { broken: false, silent: false });
+    expect(await spend()).toMatchObject({ kind: 'done', spent: true });
+  }, 10_000);
+
+  test('a tab that died with the lease blocks the account for one window only', async () => {
+    const now = spyOn(Date, 'now');
+    const start = Date.now();
+    try {
+      expect(await spendLease.take(key(), 'dead-tab', IN_FLIGHT_MS)).toBe(true);
+      expect(await spend()).toMatchObject({ kind: 'not_spent', reason: 'changed' });
+      now.mockImplementation(() => start + IN_FLIGHT_MS + 1000);
+      expect(await spendLease.renew(key(), 'someone-else', IN_FLIGHT_MS)).toBe(false);
+      expect((await spendGuard.claim(key(), free)).status).toBe('ok');
+      // The first tab wakes up again: too late.
+      expect(await spendLease.renew(key(), 'dead-tab', IN_FLIGHT_MS)).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   test('a damaged record blocks until a fresh count, it does not vanish', async () => {

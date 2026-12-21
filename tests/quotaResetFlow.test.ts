@@ -9,12 +9,17 @@ import { authFilesApi } from '@/services/api/authFiles';
 import { apiClient } from '@/services/api/client';
 import { useQuotaStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
+import { installMemoryIndexedDb } from './helpers/memoryIndexedDb';
 import { installMemoryStorage } from './helpers/memoryStorage';
 
 const KEY = 'claude:a.json';
 const RECORD = 'cpamc-reset:v1:test|claude:a.json';
 const memory = installMemoryStorage();
-afterAll(memory.restore);
+const database = installMemoryIndexedDb();
+afterAll(() => {
+  memory.restore();
+  database.restore();
+});
 const store = () => useResetStore.getState();
 const entry = () => store().entries[KEY];
 /** An account whose quota was read just now, so earlier attempts are settled. */
@@ -221,7 +226,7 @@ function mockUpstream(answerSpend: () => unknown) {
 
 let serial = 0;
 const freshFile = (): AuthFileItem => ({ name: 'a.json', auth_index: `idx-${++serial}` });
-const REQUEST = { requestId: 'id', assertMaySpend: () => {} };
+const REQUEST = { requestId: 'id', assertMaySpend: async () => {} };
 const outcomeOf = (run: Promise<void>) =>
   run.then(
     () => 'spent',
@@ -272,7 +277,7 @@ describe.each([
     try {
       await spend(freshFile(), i18n.t, {
         requestId: 'id-1',
-        assertMaySpend: () => void order.push('asked'),
+        assertMaySpend: async () => void order.push('asked'),
       });
       expect(upstream.spends[0][idField]).toBe('id-1');
       expect(order.slice(-2)).toEqual(['asked', 'sent']);

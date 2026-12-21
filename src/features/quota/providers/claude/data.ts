@@ -409,7 +409,7 @@ const claudeResetAt = new Map<string, number>();
 const prepareClaudeSpend = async (
   authIndex: string,
   t: TFunction,
-  assertMaySpend: () => void
+  assertMaySpend: () => Promise<void>
 ): Promise<{ grantId: string; orgId: string }> => {
   const usageResult = await apiCallApi.request({
     authIndex,
@@ -417,7 +417,7 @@ const prepareClaudeSpend = async (
     url: CLAUDE_USAGE_URL,
     header: { ...CLAUDE_REQUEST_HEADERS },
   });
-  assertMaySpend();
+  await assertMaySpend();
   if (usageResult.statusCode < 200 || usageResult.statusCode >= 300) {
     throw createStatusError(getApiCallErrorMessage(usageResult), usageResult.statusCode);
   }
@@ -473,8 +473,8 @@ const spendClaudeReset = async (
   }
   const { grantId, orgId } = await prepareClaudeSpend(authIndex, t, assertMaySpend);
 
-  // Nothing may be awaited between this check and the request.
-  assertMaySpend();
+  // Nothing else may be awaited between this check and the request.
+  await assertMaySpend();
   const result = await sendSpend(
     () =>
       apiCallApi.request({

@@ -8,10 +8,13 @@
  * attempt was over and that states how many resets are left.
  *
  * Whether spending is blocked is always derived from the record and the current
- * quota, never stored. (tests/quotaSpendGuard.test.ts)
+ * quota, never stored. Which of several tabs may start an attempt is decided by
+ * spendLease; the record then tells all of them how it went.
+ * (tests/quotaSpendGuard.test.ts)
  */
 
 import { create } from 'zustand';
+import { spendLease } from './spendLease';
 
 const PREFIX = 'cpamc-reset:v1:';
 
@@ -20,8 +23,14 @@ const PREFIX = 'cpamc-reset:v1:';
  * the provider after 60 s, twice as long as the panel waits for the proxy.
  */
 export const IN_FLIGHT_MS = 65_000;
-/** Lets a claim written by another tab at the same moment become visible here. */
-const CLAIM_SETTLE_MS = 60;
+/** Lets what the previous holder of the lease wrote become visible here. */
+const SETTLE_MS = 60;
+/**
+ * How long a failed unlock holds spending back when the proxy never says
+ * whether the account is locked. Without an end, such an account would stay
+ * blocked for good.
+ */
+export const UNKNOWN_LOCK_MS = 10 * 60_000;
 
 export interface SpendRecord {
   id: string;
@@ -55,8 +64,12 @@ export const spendRecordKey = (apiBase: string, accountKey: string) =>
 const isAnswered = (record: SpendRecord, read: AccountRead) =>
   read.startedAt !== null && read.startedAt >= record.readableFrom && read.resetsLeft !== null;
 
-const owesUnlock = (record: SpendRecord, read: AccountRead) =>
-  record.unlockOwed && !(read.lock.at >= record.readableFrom && read.lock.held === false);
+const owesUnlock = (record: SpendRecord, read: AccountRead) => {
+  if (!record.unlockOwed) return false;
+  const held = read.lock.at >= record.readableFrom ? read.lock.held : null;
+  if (held !== null) return held;
+  return read.startedAt === null || read.startedAt < record.readableFrom + UNKNOWN_LOCK_MS;
+};
 
 export const isSpendBlocked = (record: SpendRecord | undefined | null, read: AccountRead) =>
   Boolean(record) && (!isAnswered(record!, read) || owesUnlock(record!, read));
@@ -114,18 +127,23 @@ const parseRecord = (raw: string | null): SpendRecord | null => {
 
 const readStored = (key: string): SpendRecord | null => {
   const raw = globalThis.localStorage.getItem(key);
+  if (raw === null) return null;
   const record = parseRecord(raw);
-  if (raw === null || record) return record;
-  // Written back at once, so the next fresh count can settle it.
-  const damaged: SpendRecord = {
-    id: 'unreadable',
-    state: 'unclear',
-    readableFrom: Date.now() + 1,
-    before: null,
-    unlockOwed: false,
-  };
-  globalThis.localStorage.setItem(key, JSON.stringify(damaged));
-  return damaged;
+  const latest = Date.now() + IN_FLIGHT_MS;
+  if (record && record.readableFrom <= latest) return record;
+  // Damaged, or from a clock that ran ahead. Written back at once, so that a
+  // fresh count can settle it within the usual time.
+  const repaired: SpendRecord = record
+    ? { ...record, readableFrom: latest }
+    : {
+        id: 'unreadable',
+        state: 'unclear',
+        readableFrom: Date.now() + 1,
+        before: null,
+        unlockOwed: false,
+      };
+  globalThis.localStorage.setItem(key, JSON.stringify(repaired));
+  return repaired;
 };
 
 const loadAll = (): Record<string, SpendRecord> => {
@@ -201,13 +219,31 @@ export type SpendClaim =
 
 export const spendGuard = {
   isBlocked: (key: string, read: AccountRead) => isSpendBlocked(current(key), read),
-  owesUnlock: (key: string) => current(key)?.unlockOwed === true,
+  /** The attempt whose reset was spent while its lock may still be there. */
+  owedUnlock: (key: string): string | null => {
+    const record = current(key);
+    return record?.unlockOwed ? record.id : null;
+  },
 
-  /** Takes the account's only spend slot. Must succeed before anything is sent. */
+  /**
+   * Takes the account's only spend slot. Must succeed before anything is sent,
+   * and be handed back with finish() once the outcome is written down.
+   */
   async claim(key: string, read: AccountRead): Promise<SpendClaim> {
-    const previous = current(key);
-    if (isSpendBlocked(previous, read)) return { status: 'blocked' };
+    if (isSpendBlocked(current(key), read)) return { status: 'blocked' };
     const id = createId();
+    try {
+      if (!(await spendLease.take(key, id, IN_FLIGHT_MS))) return { status: 'blocked' };
+    } catch {
+      return { status: 'no_storage' };
+    }
+    // Alone now. Another tab may have finished an attempt a moment ago.
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+    const previous = current(key);
+    if (isSpendBlocked(previous, read)) {
+      await spendLease.end(key, id);
+      return { status: 'blocked' };
+    }
     const written = store(key, {
       id,
       state: 'sending',
@@ -217,15 +253,15 @@ export const spendGuard = {
     });
     if (!written) {
       mirror(key, previous);
+      await spendLease.end(key, id);
       return { status: 'no_storage' };
     }
-    // Two tabs may both see a free slot; the last write wins and the other backs off.
-    await new Promise((resolve) => setTimeout(resolve, CLAIM_SETTLE_MS));
-    return current(key)?.id === id ? { status: 'ok', id, previous } : { status: 'blocked' };
+    return { status: 'ok', id, previous };
   },
 
   /** Restarts the in-flight window right before sending. False = this attempt lost its slot. */
-  arm(key: string, id: string): boolean {
+  async arm(key: string, id: string): Promise<boolean> {
+    if (!(await spendLease.renew(key, id, IN_FLIGHT_MS))) return false;
     const record = current(key);
     if (record?.id !== id) return false;
     return store(key, { ...record, readableFrom: Date.now() + IN_FLIGHT_MS });
@@ -254,9 +290,16 @@ export const spendGuard = {
     if (current(key)?.id === id) store(key, previous);
   },
 
-  noteUnlock(key: string, detail: string | null) {
+  /** Hands the slot back. From here on the record alone decides. */
+  finish: (key: string, id: string) => spendLease.end(key, id),
+
+  /**
+   * Notes how the unlock for one attempt went (`detail` = why it failed). An
+   * answer that arrives late must not touch the record of a newer attempt.
+   */
+  noteUnlock(key: string, id: string, detail: string | null) {
     const record = current(key);
-    if (!record?.unlockOwed) return;
+    if (record?.id !== id || !record.unlockOwed) return;
     store(
       key,
       detail === null ? { ...record, unlockOwed: false } : { ...record, detail, seen: false }

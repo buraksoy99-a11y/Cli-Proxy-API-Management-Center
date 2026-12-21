@@ -477,8 +477,8 @@ const spendCodexReset = async (
     throw new ResetRefusedError(t('codex_quota.missing_auth_index'));
   }
 
-  // Nothing may be awaited between this check and the request.
-  assertMaySpend();
+  // Nothing else may be awaited between this check and the request.
+  await assertMaySpend();
   const result = await sendSpend(
     () =>
       apiCallApi.request({
