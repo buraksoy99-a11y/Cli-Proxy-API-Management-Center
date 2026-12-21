@@ -1,10 +1,9 @@
 /**
- * 单卡额度操作：刷新 + Codex 重置积分。
- * 流程 1:1 移植旧 QuotaSection（confirm modal、resetting 再入守卫、
- * generation-guarded commit、成功/失败通知），仅把 config 换成 adapter。
+ * 单卡额度刷新。重置与解锁见 useResetActions。
+ * generation-guarded commit、成功/失败通知。
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   captureQuotaCacheGeneration,
@@ -14,6 +13,7 @@ import {
 import type { AuthFileItem } from '@/types';
 import { getStatusFromError } from '@/utils/quota';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
+import { resetKeyOf, useResetStore } from '../resetFlow';
 import { getQuotaMap, getQuotaSetter, type QuotaAdapter, type QuotaCardState } from '../providers';
 
 const getQuotaState = (adapter: QuotaAdapter, file: AuthFileItem): QuotaCardState | undefined =>
@@ -22,14 +22,12 @@ const getQuotaState = (adapter: QuotaAdapter, file: AuthFileItem): QuotaCardStat
 export function useQuotaActions(disableControls: boolean) {
   const { t } = useTranslation();
   const showNotification = useNotificationStore((state) => state.showNotification);
-  const showConfirmation = useNotificationStore((state) => state.showConfirmation);
-  const [resettingQuotaName, setResettingQuotaName] = useState<string | null>(null);
 
   const refreshQuota = useCallback(
     async (file: AuthFileItem, adapter: QuotaAdapter) => {
       if (disableControls || file.disabled) return;
       const cacheKey = getQuotaCacheKey(file);
-      if (resettingQuotaName === cacheKey) return;
+      if (useResetStore.getState().entries[resetKeyOf(adapter.type, file)]?.phase) return;
       if (getQuotaState(adapter, file)?.status === 'loading') return;
       const cacheGeneration = captureQuotaCacheGeneration(file.name);
       const setQuota = getQuotaSetter(adapter);
@@ -63,55 +61,8 @@ export function useQuotaActions(disableControls: boolean) {
         });
       }
     },
-    [disableControls, resettingQuotaName, showNotification, t]
+    [disableControls, showNotification, t]
   );
 
-  const resetQuota = useCallback(
-    (file: AuthFileItem, adapter: QuotaAdapter) => {
-      const resetQuotaFn = adapter.resetQuota;
-      if (!resetQuotaFn) return;
-      if (disableControls || file.disabled) return;
-      const cacheKey = getQuotaCacheKey(file);
-      if (getQuotaState(adapter, file)?.status === 'loading') return;
-      if (resettingQuotaName === cacheKey) return;
-
-      showConfirmation({
-        title: t(`${adapter.i18nPrefix}.reset_confirm_title`),
-        message: t(`${adapter.i18nPrefix}.reset_confirm_message`, { name: file.name }),
-        confirmText: t(`${adapter.i18nPrefix}.reset_confirm_button`),
-        variant: 'primary',
-        onConfirm: async () => {
-          const cacheGeneration = captureQuotaCacheGeneration(file.name);
-          const setQuota = getQuotaSetter(adapter);
-          setResettingQuotaName(cacheKey);
-          try {
-            const data = await resetQuotaFn(file, t);
-            commitIfQuotaCacheCurrent(cacheGeneration, () => {
-              setQuota((prev) => ({
-                ...prev,
-                [cacheKey]: adapter.buildSuccessState(data),
-              }));
-              showNotification(
-                t(`${adapter.i18nPrefix}.reset_success`, { name: file.name }),
-                'success'
-              );
-            });
-          } catch (err: unknown) {
-            const message = err instanceof Error ? err.message : t('common.unknown_error');
-            commitIfQuotaCacheCurrent(cacheGeneration, () => {
-              showNotification(
-                t(`${adapter.i18nPrefix}.reset_failed`, { name: file.name, message }),
-                'error'
-              );
-            });
-          } finally {
-            setResettingQuotaName((current) => (current === cacheKey ? null : current));
-          }
-        },
-      });
-    },
-    [disableControls, resettingQuotaName, showConfirmation, showNotification, t]
-  );
-
-  return { resettingQuotaName, refreshQuota, resetQuota };
+  return { refreshQuota };
 }

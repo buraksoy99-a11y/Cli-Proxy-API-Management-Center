@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   captureQuotaCacheGeneration,
@@ -13,6 +13,9 @@ import { isRuntimeOnlyAuthFile, type QuotaProviderType } from '@/features/authFi
 import { Button } from '@/components/ui/Button';
 import { IconRefreshCw } from '@/components/ui/icons';
 import { bindQuotaClasses } from '@/features/quota/types';
+import { ResetNotice } from '@/features/quota/components/ResetNotice';
+import { useResetActions } from '@/features/quota/hooks/useResetActions';
+import { isSpendBlocked, resetKeyOf, useResetStore } from '@/features/quota/resetFlow';
 import { QUOTA_ADAPTERS, type QuotaCardState } from '@/features/quota/providers';
 import styles from './AuthFileQuota.module.scss';
 
@@ -37,10 +40,15 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
   const { file, quotaType, disableControls } = props;
   const { t } = useTranslation();
   const showNotification = useNotificationStore((state) => state.showNotification);
-  const showConfirmation = useNotificationStore((state) => state.showConfirmation);
-  const [resettingQuota, setResettingQuota] = useState(false);
   const adapter = QUOTA_ADAPTERS[quotaType];
   const cacheKey = getQuotaCacheKey(file);
+  const resetKey = resetKeyOf(quotaType, file);
+  const resetEntry = useResetStore((state) => state.entries[resetKey]);
+  const dismissReset = useResetStore((state) => state.dismiss);
+  const resettingQuota = Boolean(resetEntry?.phase);
+  const { spendReset, unlock } = useResetActions({
+    disabled: disableControls || isRuntimeOnlyAuthFile(file),
+  });
 
   const storedQuota = useQuotaStore((state) => {
     if (quotaType === 'antigravity')
@@ -106,81 +114,26 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
     updateQuotaState,
   ]);
 
-  const resetQuotaForFile = useCallback(() => {
-    if (disableControls) return;
-    if (isRuntimeOnlyAuthFile(file)) return;
-    if (file.disabled) return;
-    if (quota?.status === 'loading') return;
-    if (resettingQuota) return;
-
-    const resetQuota = adapter.resetQuota;
-    if (!resetQuota) return;
-
-    showConfirmation({
-      title: t(`${adapter.i18nPrefix}.reset_confirm_title`),
-      message: t(`${adapter.i18nPrefix}.reset_confirm_message`, { name: file.name }),
-      confirmText: t(`${adapter.i18nPrefix}.reset_confirm_button`),
-      variant: 'primary',
-      onConfirm: async () => {
-        const cacheGeneration = captureQuotaCacheGeneration(file.name);
-        setResettingQuota(true);
-        try {
-          const data = await resetQuota(file, t);
-          commitIfQuotaCacheCurrent(cacheGeneration, () => {
-            updateQuotaState((prev) => ({
-              ...prev,
-              [cacheKey]: adapter.buildSuccessState(data),
-            }));
-            showNotification(
-              t(`${adapter.i18nPrefix}.reset_success`, { name: file.name }),
-              'success'
-            );
-          });
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : t('common.unknown_error');
-          commitIfQuotaCacheCurrent(cacheGeneration, () => {
-            showNotification(
-              t(`${adapter.i18nPrefix}.reset_failed`, { name: file.name, message }),
-              'error'
-            );
-          });
-        } finally {
-          setResettingQuota(false);
-        }
-      },
-    });
-  }, [
-    adapter,
-    cacheKey,
-    disableControls,
-    file,
-    quota?.status,
-    resettingQuota,
-    showConfirmation,
-    showNotification,
-    t,
-    updateQuotaState,
-  ]);
-
   const quotaStatus = quota?.status ?? 'idle';
   const canRefreshQuota = !disableControls && !file.disabled && !resettingQuota;
-  const canUseResetQuota = canRefreshQuota && quotaStatus !== 'loading';
+  const canUseResetQuota =
+    canRefreshQuota && quotaStatus !== 'loading' && !isSpendBlocked(resetEntry);
   const showResetQuotaAction = quota !== undefined && Boolean(adapter.canResetQuota?.(quota));
   const resetQuotaAction =
-    adapter.resetQuota && showResetQuotaAction ? (
+    adapter.spendReset && showResetQuotaAction ? (
       <Button
         type="button"
         variant="secondary"
         size="sm"
         className={styles.quotaResetCreditButton}
-        onClick={() => resetQuotaForFile()}
+        onClick={() => spendReset(file, adapter)}
         disabled={!canUseResetQuota}
         loading={resettingQuota}
-        title={t(`${adapter.i18nPrefix}.reset_button`)}
-        aria-label={t(`${adapter.i18nPrefix}.reset_button`)}
+        title={t('quota_reset.spend_button')}
+        aria-label={t('quota_reset.spend_button')}
       >
         {!resettingQuota && <IconRefreshCw size={14} />}
-        {t(`${adapter.i18nPrefix}.reset_button`)}
+        {t('quota_reset.spend_button')}
       </Button>
     ) : undefined;
   const quotaErrorMessage = resolveQuotaErrorMessage(
@@ -233,6 +186,12 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
           )}
         </div>
       )}
+      <ResetNotice
+        entry={resetEntry}
+        disabled={disableControls}
+        onRetryUnlock={() => unlock(file, adapter)}
+        onDismiss={() => dismissReset(resetKey)}
+      />
     </div>
   );
 }

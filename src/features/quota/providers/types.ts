@@ -46,7 +46,11 @@ export interface QuotaProviderData<TState, TData> {
   i18nPrefix: string;
   filterFn: (file: AuthFileItem) => boolean;
   fetchQuota: (file: AuthFileItem, t: TFunction) => Promise<TData>;
-  resetQuota?: (file: AuthFileItem, t: TFunction) => Promise<TData>;
+  /**
+   * Spends exactly one reset and nothing else (no lock clearing, no re-read).
+   * Throws ResetOutcomeUnknownError when the answer never came. See resetFlow.ts.
+   */
+  spendReset?: (file: AuthFileItem, t: TFunction) => Promise<void>;
   canResetQuota?: (quota: TState) => boolean;
   storeSelector: (state: QuotaStore) => Record<string, TState>;
   storeSetter: keyof QuotaStore;

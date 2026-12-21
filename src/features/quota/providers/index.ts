@@ -38,7 +38,7 @@ export interface QuotaAdapter {
   i18nPrefix: string;
   filterFn: (file: AuthFileItem) => boolean;
   fetchQuota: (file: AuthFileItem, t: TFunction) => Promise<unknown>;
-  resetQuota?: (file: AuthFileItem, t: TFunction) => Promise<unknown>;
+  spendReset?: (file: AuthFileItem, t: TFunction) => Promise<void>;
   canResetQuota?: (quota: QuotaCardState) => boolean;
   storeSelector: (state: QuotaStore) => Record<string, QuotaCardState>;
   storeSetter: keyof QuotaStore;

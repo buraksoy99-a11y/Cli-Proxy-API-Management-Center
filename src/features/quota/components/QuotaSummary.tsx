@@ -25,9 +25,15 @@ function headline(
 ) {
   if (listLoading && summary.total === 0) return t('quota_tank.headline_loading');
   if (summary.total === 0) return t('quota_tank.headline_empty');
-  const loaded = summary.working + summary.resting;
+  const loaded = summary.working + summary.resting + summary.blocked;
   if (loaded === 0) {
     return summary.pending > 0 ? t('quota_tank.headline_loading') : t('quota_tank.headline_idle');
+  }
+  if (summary.blocked > 0) {
+    const stopped = summary.resting + summary.blocked;
+    return summary.working === 0
+      ? t('quota_tank.headline_all_stopped', { count: stopped })
+      : t('quota_tank.headline_stopped', { count: summary.working, stopped });
   }
   if (summary.working === 0)
     return t('quota_tank.headline_all_resting', { count: summary.resting });

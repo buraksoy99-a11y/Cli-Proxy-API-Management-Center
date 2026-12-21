@@ -33,6 +33,7 @@ import {
   isDisabledAuthFile,
 } from '@/utils/quota';
 import { normalizeAuthIndex } from '@/utils/authIndex';
+import { createSpendLedger, ResetOutcomeUnknownError, sendSpend } from '../../spendRequest';
 import type { QuotaProviderData } from '../types';
 
 export type ClaudeQuotaData = {
@@ -40,6 +41,8 @@ export type ClaudeQuotaData = {
   extraUsage?: ClaudeExtraUsage | null;
   planType?: string | null;
   resetGrants?: ClaudeResetGrants | null;
+  /** Limits came from the proxy's headers, which say nothing about free resets. */
+  resetsUnknown?: boolean;
 };
 
 const CLAUDE_RESET_GRANT_ID_PATTERN = /^[a-z0-9_-]{1,40}$/i;
@@ -71,6 +74,7 @@ export const parseClaudeResetGrants = (
     nextGrantId: next ? (normalizeStringValue(next.id) ?? null) : null,
     expiresAt: next ? (normalizeStringValue(next.ends_at) ?? null) : null,
     cooldownUntil: normalizeStringValue(block.cooldown_until) ?? null,
+    ...(next?.use_requires_limit === true && block.at_limit === false ? { needsLimit: true } : {}),
   };
 };
 
@@ -79,7 +83,9 @@ export const canResetClaudeQuota = (
   nowMs: number = Date.now()
 ): boolean => {
   const grants = quota.resetGrants;
-  if (!grants || grants.availableCount <= 0 || !grants.nextGrantId) return false;
+  if (!grants || grants.availableCount <= 0 || !grants.nextGrantId || grants.needsLimit) {
+    return false;
+  }
   const cooldownMs = grants.cooldownUntil ? Date.parse(grants.cooldownUntil) : NaN;
   return !(Number.isFinite(cooldownMs) && cooldownMs > nowMs);
 };
@@ -256,7 +262,8 @@ const readHeaderSnapshot = (value: unknown): HeaderSnapshot | null => {
 export const buildClaudeWindowsFromHeaders = (
   file: AuthFileItem,
   t: TFunction,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  notBeforeMs: number = 0
 ): ClaudeQuotaWindow[] => {
   const snapshots: HeaderSnapshot[] = [];
   const account = readHeaderSnapshot(file['quota']);
@@ -268,11 +275,13 @@ export const buildClaudeWindowsFromHeaders = (
       if (snapshot) snapshots.push(snapshot);
     }
   }
-  snapshots.sort((a, b) => b.observedMs - a.observedMs);
+  // Numbers from before a reset would show the refilled account as still empty.
+  const fresh = snapshots.filter((snapshot) => snapshot.observedMs >= notBeforeMs);
+  fresh.sort((a, b) => b.observedMs - a.observedMs);
 
   const windows: ClaudeQuotaWindow[] = [];
   for (const { bucket, id, labelKey, periodHours } of CLAUDE_HEADER_BUCKETS) {
-    const source = snapshots.find((s) => `${HEADER_PREFIX}${bucket}-utilization` in s.signals);
+    const source = fresh.find((s) => `${HEADER_PREFIX}${bucket}-utilization` in s.signals);
     if (!source) continue;
     const utilization = Number(source.signals[`${HEADER_PREFIX}${bucket}-utilization`]);
     const resetSec = Number(source.signals[`${HEADER_PREFIX}${bucket}-reset`]);
@@ -345,9 +354,14 @@ const fetchClaudeQuota = async (file: AuthFileItem, t: TFunction): Promise<Claud
     // Anthropic rate-limits its usage endpoint per account; fall back to the proxy's own copy of
     // the rate-limit headers so the account still shows its limits instead of an error.
     // Not for an account whose login is gone: its old numbers would make a dead account look fine.
-    const fallback = buildClaudeWindowsFromHeaders(file, t);
+    const fallback = buildClaudeWindowsFromHeaders(
+      file,
+      t,
+      Date.now(),
+      claudeResetAt.get(authIndex)
+    );
     if (fallback.length > 0) {
-      return { windows: fallback, planType, resetGrants: null };
+      return { windows: fallback, planType, resetGrants: null, resetsUnknown: true };
     }
   }
 
@@ -370,18 +384,6 @@ const fetchClaudeQuota = async (file: AuthFileItem, t: TFunction): Promise<Claud
   };
 };
 
-const createClaudeResetRequestId = (): string => {
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
-  }
-
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
-    const value = Math.floor(Math.random() * 16);
-    const segment = char === 'x' ? value : (value & 0x3) | 0x8;
-    return segment.toString(16);
-  });
-};
-
 const parseJsonObject = (body: unknown, bodyText?: string): Record<string, unknown> | null => {
   const source = body ?? bodyText;
   if (typeof source === 'string') {
@@ -395,14 +397,16 @@ const parseJsonObject = (body: unknown, bodyText?: string): Record<string, unkno
   return source && typeof source === 'object' ? (source as Record<string, unknown>) : null;
 };
 
-const consumeClaudeResetGrant = async (file: AuthFileItem, t: TFunction): Promise<void> => {
-  const rawAuthIndex = file['auth_index'] ?? file.authIndex;
-  const authIndex = normalizeAuthIndex(rawAuthIndex);
-  if (!authIndex) {
-    throw new Error(t('claude_quota.missing_auth_index'));
-  }
+const claudeSpends = createSpendLedger<{ grantId: string; orgId: string }>();
 
-  // Re-read the grant right before spending so a stale card never picks an old grant id.
+/** When each account was last reset from this panel, by auth index. */
+const claudeResetAt = new Map<string, number>();
+
+/** Picks the grant to spend. Read right before spending so a stale card never picks an old id. */
+const prepareClaudeSpend = async (
+  authIndex: string,
+  t: TFunction
+): Promise<{ grantId: string; orgId: string }> => {
   const usageResult = await apiCallApi.request({
     authIndex,
     method: 'GET',
@@ -415,8 +419,10 @@ const consumeClaudeResetGrant = async (file: AuthFileItem, t: TFunction): Promis
   const grants = parseClaudeResetGrants(
     parseClaudeUsagePayload(usageResult.body ?? usageResult.bodyText)?.cedar_ember
   );
-  if (!grants || !canResetClaudeQuota({ resetGrants: grants })) {
-    throw new Error(t('claude_quota.reset_unavailable'));
+  if (!grants?.nextGrantId || !canResetClaudeQuota({ resetGrants: grants })) {
+    throw new Error(
+      t(grants?.needsLimit ? 'claude_quota.reset_not_limited' : 'claude_quota.reset_unavailable')
+    );
   }
 
   const profileResult = await apiCallApi.request({
@@ -434,33 +440,59 @@ const consumeClaudeResetGrant = async (file: AuthFileItem, t: TFunction): Promis
   if (!orgId) {
     throw new Error(t('claude_quota.reset_missing_org'));
   }
-
-  const result = await apiCallApi.request({
-    authIndex,
-    method: 'POST',
-    url: CLAUDE_RESET_RATE_LIMITS_URL.replace('{org_id}', encodeURIComponent(orgId)),
-    header: { ...CLAUDE_REQUEST_HEADERS },
-    data: JSON.stringify({
-      program: CLAUDE_RESET_GRANT_PROGRAM,
-      grant_id: grants.nextGrantId,
-      request_id: createClaudeResetRequestId(),
-    }),
-  });
-  if (result.statusCode < 200 || result.statusCode >= 300) {
-    throw createStatusError(getApiCallErrorMessage(result), result.statusCode);
-  }
-
-  // A 200 is not enough: the grant is only spent when Anthropic answers `result: "reset"`.
-  const body = parseJsonObject(result.body, result.bodyText);
-  if (normalizeStringValue(body?.result) !== 'reset') {
-    const reason = normalizeStringValue(body?.reason) ?? normalizeStringValue(body?.result);
-    throw new Error(reason ?? t('common.unknown_error'));
-  }
+  return { grantId: grants.nextGrantId, orgId };
 };
 
-const resetClaudeQuota = async (file: AuthFileItem, t: TFunction): Promise<ClaudeQuotaData> => {
-  await consumeClaudeResetGrant(file, t);
-  return fetchClaudeQuota(file, t);
+/** Answers that prove nothing was spent, with the text to show for each. */
+const CLAUDE_SPEND_REFUSALS = new Map([
+  ['not_limited', 'claude_quota.reset_not_limited'],
+  ['cooldown', 'claude_quota.reset_unavailable'],
+  ['ineligible', 'claude_quota.reset_unavailable'],
+  ['unavailable', 'claude_quota.reset_unavailable'],
+]);
+
+const spendClaudeReset = async (file: AuthFileItem, t: TFunction): Promise<void> => {
+  const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
+  if (!authIndex) {
+    throw new Error(t('claude_quota.missing_auth_index'));
+  }
+
+  const replay = claudeSpends.pending(authIndex);
+  const request = replay ?? claudeSpends.open(authIndex, await prepareClaudeSpend(authIndex, t));
+
+  // Refusing a replay says nothing about the first, unanswered request.
+  const refuse = (message: string) => {
+    claudeSpends.settle(authIndex);
+    return replay ? new ResetOutcomeUnknownError(message) : new Error(message);
+  };
+
+  const { result, refused } = await sendSpend(
+    () =>
+      apiCallApi.request({
+        authIndex,
+        method: 'POST',
+        url: CLAUDE_RESET_RATE_LIMITS_URL.replace('{org_id}', encodeURIComponent(request.orgId)),
+        header: { ...CLAUDE_REQUEST_HEADERS },
+        data: JSON.stringify({
+          program: CLAUDE_RESET_GRANT_PROGRAM,
+          grant_id: request.grantId,
+          request_id: request.requestId,
+        }),
+      }),
+    getApiCallErrorMessage
+  );
+  if (refused !== null) throw refuse(refused);
+
+  // A 200 is not enough: Anthropic says in `result` what actually happened.
+  const code = normalizeStringValue(parseJsonObject(result.body, result.bodyText)?.result);
+  if (code === 'reset' || code === 'already_used') {
+    claudeSpends.settle(authIndex);
+    claudeResetAt.set(authIndex, Date.now());
+    return;
+  }
+  const refusal = CLAUDE_SPEND_REFUSALS.get(code ?? '');
+  if (refusal) throw refuse(t(refusal));
+  throw new ResetOutcomeUnknownError(code ?? t('common.unknown_error'));
 };
 
 export const CLAUDE_CONFIG: QuotaProviderData<ClaudeQuotaState, ClaudeQuotaData> = {
@@ -468,7 +500,7 @@ export const CLAUDE_CONFIG: QuotaProviderData<ClaudeQuotaState, ClaudeQuotaData>
   i18nPrefix: 'claude_quota',
   filterFn: (file) => isClaudeFile(file) && !isDisabledAuthFile(file),
   fetchQuota: fetchClaudeQuota,
-  resetQuota: resetClaudeQuota,
+  spendReset: spendClaudeReset,
   canResetQuota: (quota) => canResetClaudeQuota(quota),
   storeSelector: (state) => state.claudeQuota,
   storeSetter: 'setClaudeQuota',
@@ -479,6 +511,7 @@ export const CLAUDE_CONFIG: QuotaProviderData<ClaudeQuotaState, ClaudeQuotaData>
     extraUsage: data.extraUsage,
     planType: data.planType,
     resetGrants: data.resetGrants,
+    ...(data.resetsUnknown ? { resetsUnknown: true } : {}),
   }),
   buildErrorState: (message, status) => ({
     status: 'error',

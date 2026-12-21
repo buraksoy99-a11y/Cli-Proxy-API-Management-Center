@@ -74,7 +74,7 @@ export function QuotaCard(props: QuotaCardProps) {
   );
   const showReset =
     status === 'success' &&
-    Boolean(adapter.resetQuota) &&
+    Boolean(adapter.spendReset) &&
     quota !== undefined &&
     Boolean(adapter.canResetQuota?.(quota));
 
@@ -144,10 +144,10 @@ export function QuotaCard(props: QuotaCardProps) {
               className={styles.actionPill}
               onClick={onReset}
               disabled={!canRefresh || loading || resetting}
-              title={t(`${adapter.i18nPrefix}.reset_button`)}
+              title={t('quota_reset.spend_button')}
             >
               <IconRefreshCw size={13} className={resetting ? styles.spinning : undefined} />
-              {t(`${adapter.i18nPrefix}.reset_button`)}
+              {t('quota_reset.spend_button')}
             </button>
           )}
           <button

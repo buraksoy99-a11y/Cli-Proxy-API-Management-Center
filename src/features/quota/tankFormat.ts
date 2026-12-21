@@ -17,3 +17,20 @@ export function formatTankDuration(t: TFunction, ms: number): string {
 export function formatTankPercent(t: TFunction, value: number): string {
   return t('quota_tank.percent', { value: Math.round(value) });
 }
+
+/** A day, for deadlines that are not close: `27 Ara`. Within a day it is a moment. */
+export function formatTankDay(language: string, ms: number, nowMs: number): string {
+  if (ms - nowMs < 24 * 60 * 60 * 1000) return formatTankMoment(language, ms, nowMs);
+  return new Date(ms).toLocaleDateString(language, { day: 'numeric', month: 'short' });
+}
+
+/** A clock time today, otherwise a date and time: `14:32`, `23 Ara 14:32`. */
+export function formatTankMoment(language: string, ms: number, nowMs: number): string {
+  const date = new Date(ms);
+  const sameDay = date.toDateString() === new Date(nowMs).toDateString();
+  return date.toLocaleString(language, {
+    ...(sameDay ? {} : { day: 'numeric', month: 'short' }),
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}

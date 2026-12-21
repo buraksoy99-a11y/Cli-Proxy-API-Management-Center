@@ -46,6 +46,8 @@ export interface TankModel {
   freeResets: number;
   /** Loaded and the level window is empty. */
   resting: boolean;
+  /** The proxy sends this account nothing until then, whatever its level says. */
+  lockedUntilMs: number | null;
 }
 
 export interface TankInput {
@@ -54,6 +56,7 @@ export interface TankInput {
   email?: string;
   provider: QuotaProviderType;
   quota: unknown;
+  lockedUntilMs?: number | null;
 }
 
 const clampPercent = (value: number) => Math.min(100, Math.max(0, value));
@@ -165,6 +168,7 @@ export function buildTankModel(input: TankInput): TankModel {
     weeklyResetMs: null,
     freeResets: 0,
     resting: false,
+    lockedUntilMs: input.lockedUntilMs ?? null,
   };
   if (status !== 'success') return base;
 
@@ -214,6 +218,8 @@ export interface FarmSummary {
   total: number;
   working: number;
   resting: number;
+  /** Short limit has room, but the proxy lock or a used-up week stops it. */
+  blocked: number;
   failed: number;
   /** Not loaded yet, or loading. */
   pending: number;
@@ -230,6 +236,7 @@ export function buildFarmSummary(
 ): FarmSummary {
   let working = 0;
   let resting = 0;
+  let blocked = 0;
   let failed = 0;
   let pending = 0;
   let freeResets = 0;
@@ -239,6 +246,8 @@ export function buildFarmSummary(
     if (tank.status === 'error') failed += 1;
     else if (tank.status !== 'success') pending += 1;
     else if (tank.resting) resting += 1;
+    else if (tank.weekly !== null && tank.weekly <= 0) blocked += 1;
+    else if (tank.lockedUntilMs !== null && tank.lockedUntilMs > nowMs) blocked += 1;
     else working += 1;
     freeResets += tank.freeResets;
 
@@ -265,7 +274,17 @@ export function buildFarmSummary(
     })
     .filter((pool): pool is TankPool => pool !== null);
 
-  return { total: tanks.length, working, resting, failed, pending, next, freeResets, pools };
+  return {
+    total: tanks.length,
+    working,
+    resting,
+    blocked,
+    failed,
+    pending,
+    next,
+    freeResets,
+    pools,
+  };
 }
 
 /* ----------------------------------------------------------------- forecast */

@@ -13,6 +13,7 @@ import { LANGUAGE_LABEL_KEYS, SUPPORTED_LANGUAGES } from '@/utils/constants';
  */
 const FULL_NAMESPACES = [
   'quota_tank',
+  'quota_reset',
   'quota_management',
   'claude_quota',
   'codex_quota',

@@ -1,0 +1,40 @@
+@use '../tankTokens' as *;
+
+.body {
+  @include tank-tokens;
+  display: grid;
+  gap: 12px;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.name {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.steps {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 20px;
+  list-style: decimal;
+
+  li::marker {
+    color: var(--text-secondary);
+  }
+
+  strong {
+    color: var(--tank-low);
+    font-weight: 600;
+  }
+}
+
+.warning {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--tank-mid) 16%, transparent);
+}

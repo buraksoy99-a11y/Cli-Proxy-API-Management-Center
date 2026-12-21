@@ -124,6 +124,22 @@
   }
 }
 
+/* Sits on the cap: closed, whatever is in the tank. */
+.lock {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  z-index: 2;
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--tank-low);
+  color: var(--tank-yard-bottom);
+  transform: translateX(-54%);
+}
+
 .token {
   position: absolute;
   top: -10px;

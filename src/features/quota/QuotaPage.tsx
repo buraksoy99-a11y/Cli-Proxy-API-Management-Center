@@ -1,10 +1,12 @@
 /**
- * Quota page: summary headline, tank farm, 24-hour refill forecast and a
- * detail row per credential.
+ * Quota page: summary headline, reset section, tank farm, 24-hour refill
+ * forecast and a detail row per credential.
  *
  * Behaviour contracts kept from the card-grid version:
  * - every visible credential is read once per visit (useQuotaAutoLoad) and never
  *   polled; Devin keeps its own first-sight query;
+ * - the account list alone is re-read every minute while the page is visible. It
+ *   asks only the proxy, never a provider, and keeps the lock state honest;
  * - cacheGeneration 会话隔离 + request-id 去重（见 useQuotaBatchLoader）；
  * - 文件列表变化后按 provider 剪枝额度缓存（已删文件不残留）；
  * - useHeaderRefresh 单槽位：本页唯一注册者，全局刷新 = 重取文件列表。
@@ -19,6 +21,7 @@ import { IconRefreshCw, IconSearch, IconX } from '@/components/ui/icons';
 import { Select } from '@/components/ui/Select';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { useInterval } from '@/hooks/useInterval';
 import { useNow } from '@/hooks/useNow';
 import { prefersReducedMotion, useRevealGroup } from '@/hooks/motion';
 import { useAuthStore, useQuotaStore, useThemeStore } from '@/stores';
@@ -26,6 +29,7 @@ import type { AuthFileItem, ResolvedTheme } from '@/types';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import { ProviderTabs } from '@/features/authFiles/components/ProviderTabs';
 import { QuotaSummary } from './components/QuotaSummary';
+import { RescuePanel } from './components/RescuePanel';
 import { TankFarm } from './components/TankFarm';
 import { RefillForecast } from './components/RefillForecast';
 import { QuotaAccountRow } from './components/QuotaAccountRow';
@@ -46,6 +50,8 @@ import {
   sortQuotaEntries,
   type QuotaFileEntry,
 } from './logic';
+import { buildRescueModel, readLocks, type RescueAccount } from './rescueModel';
+import { isSpendBlocked, resetKeyOf, useResetStore } from './resetFlow';
 import { nextRecoveryMs } from './resetSchedule';
 import { buildFarmSummary, buildForecastEvents, buildTankModel, type TankModel } from './tankModel';
 import { useQuotaAutoLoad } from './hooks/useQuotaAutoLoad';
@@ -53,14 +59,18 @@ import { QUOTA_ADAPTERS, getQuotaSetter, type QuotaCardState } from './providers
 import type { QuotaProviderType } from './providers/types';
 import { useDevinQuotaAutoLoad } from './providers/devin/useDevinQuotaAutoLoad';
 import { useQuotaActions } from './hooks/useQuotaActions';
+import { useResetActions } from './hooks/useResetActions';
 import { useQuotaBatchLoader } from './hooks/useQuotaBatchLoader';
+import { isClaudeLoginLost } from './providers/claude/data';
 import { readQuotaUiState, writeQuotaUiState } from './uiState';
 import styles from './QuotaPage.module.scss';
 
 const TAB_IDS: string[] = ['all', ...QUOTA_TAB_ORDER];
 const SKELETON_CARD_COUNT = 6;
 
-const tankKeyOf = (entry: QuotaFileEntry) => `${entry.type}:${getQuotaCacheKey(entry.file)}`;
+const LOCK_REFRESH_MS = 60_000;
+
+const tankKeyOf = (entry: QuotaFileEntry) => resetKeyOf(entry.type, entry.file);
 
 export function QuotaPage() {
   const { t } = useTranslation();
@@ -113,6 +123,42 @@ export function QuotaPage() {
       if (isCurrent()) setLoading(false);
     }
   }, [connectionStatus, sessionGeneration, t]);
+
+  // Quiet re-read: new lock state without the loading flag, dropped if a full load started.
+  const quietRequestRef = useRef(0);
+  const reloadFiles = useCallback(async (): Promise<AuthFileItem[] | null> => {
+    if (connectionStatus !== 'connected') return null;
+    const requestId = listRequestRef.current;
+    const quietId = ++quietRequestRef.current;
+    try {
+      const data = await authFilesApi.list();
+      const current =
+        requestId === listRequestRef.current &&
+        quietId === quietRequestRef.current &&
+        sessionGeneration === useQuotaStore.getState().cacheGeneration;
+      if (!current) return null;
+      setFiles(data.files);
+      return data.files;
+    } catch {
+      return null;
+    }
+  }, [connectionStatus, sessionGeneration]);
+
+  const listReady = filesGeneration === sessionGeneration && !error;
+  useInterval(
+    () => {
+      if (document.visibilityState === 'visible') void reloadFiles();
+    },
+    listReady ? LOCK_REFRESH_MS : null
+  );
+  useEffect(() => {
+    if (!listReady) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void reloadFiles();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [listReady, reloadFiles]);
 
   useHeaderRefresh(loadFiles);
 
@@ -229,7 +275,10 @@ export function QuotaPage() {
   /* ---------- 加载与操作 ---------- */
 
   const { batchLoading, loadQuota } = useQuotaBatchLoader();
-  const { resettingQuotaName, refreshQuota, resetQuota } = useQuotaActions(disableControls);
+  const { refreshQuota } = useQuotaActions(disableControls);
+  const { spendReset, unlock } = useResetActions({ disabled: disableControls, reloadFiles });
+  const resetEntries = useResetStore((state) => state.entries);
+  const dismissReset = useResetStore((state) => state.dismiss);
 
   const pendingRefreshRef = useRef<number | null>(null);
   const prevLoadingRef = useRef(loading);
@@ -273,7 +322,17 @@ export function QuotaPage() {
     batchLoading ||
     Boolean(error) ||
     filesGeneration !== sessionGeneration;
-  useQuotaAutoLoad(pageItems, autoLoadDisabled, getQuota, loadQuota);
+  // The reset section covers every account, so the ones that can hold resets are
+  // read whatever tab or page is open. Capped like a page.
+  const autoLoadItems = useMemo(() => {
+    const shown = new Set(pageItems);
+    const resettable = entries.filter((entry) => QUOTA_ADAPTERS[entry.type].spendReset);
+    return [
+      ...pageItems,
+      ...resettable.slice(0, QUOTA_PAGE_SIZE).filter((entry) => !shown.has(entry)),
+    ];
+  }, [entries, pageItems]);
+  useQuotaAutoLoad(autoLoadItems, autoLoadDisabled, getQuota, loadQuota);
 
   useDevinQuotaAutoLoad(
     pageItems,
@@ -298,14 +357,38 @@ export function QuotaPage() {
         email: entry.file.email,
         provider: entry.type,
         quota: getQuota(entry),
+        lockedUntilMs:
+          readLocks(entry.file, clockNow).find((lock) => lock.model === null)?.untilMs ?? null,
       }),
-    [getQuota]
+    [clockNow, getQuota]
   );
   const allTanks = useMemo(() => entries.map(toTank), [entries, toTank]);
   const pageTanks = useMemo(() => pageItems.map(toTank), [pageItems, toTank]);
   const summary = useMemo(
     () => buildFarmSummary(allTanks, QUOTA_TAB_ORDER, clockNow),
     [allTanks, clockNow]
+  );
+  const rescue = useMemo(
+    () =>
+      buildRescueModel(
+        entries.map((entry, index) => {
+          const quota = getQuota(entry);
+          return {
+            key: tankKeyOf(entry),
+            file: entry.file,
+            provider: entry.type,
+            quota,
+            tank: allTanks[index],
+            loginLost: isClaudeLoginLost(entry.file),
+            canSpend:
+              quota?.status === 'success' &&
+              Boolean(QUOTA_ADAPTERS[entry.type].canResetQuota?.(quota)),
+          };
+        }),
+        resetEntries,
+        clockNow
+      ),
+    [allTanks, clockNow, entries, getQuota, resetEntries]
   );
   const forecastEvents = useMemo(
     () => buildForecastEvents(pageTanks, clockNow),
@@ -347,6 +430,35 @@ export function QuotaPage() {
     [entries, entryByKey, pageItems, resolveNextRecovery, sortMode]
   );
 
+  const spendOn = useCallback(
+    (entry: QuotaFileEntry, tank: TankModel, tight: boolean) => {
+      const left = [tank.level, tank.weekly].filter((value): value is number => value !== null);
+      spendReset(entry.file, QUOTA_ADAPTERS[entry.type], {
+        available: tank.freeResets,
+        headroom: tight || left.length === 0 ? null : Math.min(...left),
+      });
+    },
+    [spendReset]
+  );
+  const handleRescueSpend = useCallback(
+    (account: RescueAccount) => {
+      const entry = entryByKey.get(account.key);
+      if (entry) spendOn(entry, account.tank, account.limits.length > 0);
+    },
+    [entryByKey, spendOn]
+  );
+  const handleRescueUnlock = useCallback(
+    (account: RescueAccount) => {
+      const entry = entryByKey.get(account.key);
+      if (entry) unlock(entry.file, QUOTA_ADAPTERS[entry.type]);
+    },
+    [entryByKey, unlock]
+  );
+  const tightKeys = useMemo(
+    () => new Set(rescue.rows.filter((row) => row.limits.length > 0).map((row) => row.key)),
+    [rescue]
+  );
+
   const handleTankSelect = useCallback(
     (tank: TankModel) => {
       const entry = entryByKey.get(tank.key);
@@ -366,10 +478,7 @@ export function QuotaPage() {
     [canUseActions, entryByKey, jumpTo, refreshQuota, selectedKey]
   );
 
-  const freeResetsByKey = useMemo(
-    () => new Map(pageTanks.map((tank) => [tank.key, tank.freeResets])),
-    [pageTanks]
-  );
+  const tankByKey = useMemo(() => new Map(allTanks.map((tank) => [tank.key, tank])), [allTanks]);
 
   /* ---------- render ---------- */
 
@@ -389,6 +498,21 @@ export function QuotaPage() {
         resolvedTheme={resolvedTheme}
         onJump={jumpTo}
       />
+
+      {(entries.length > 0 || (loading && !error)) && (
+        <RescuePanel
+          model={rescue}
+          entries={resetEntries}
+          nowMs={clockNow}
+          resolvedTheme={resolvedTheme}
+          loading={loading && entries.length === 0}
+          disabled={!canUseActions}
+          onSpend={handleRescueSpend}
+          onUnlock={handleRescueUnlock}
+          onDismiss={dismissReset}
+          onJump={jumpTo}
+        />
+      )}
 
       <section className={styles.workbench}>
         {/* 提供商导航与搜索工具栏分层，避免不同控件争夺视觉焦点。 */}
@@ -565,10 +689,13 @@ export function QuotaPage() {
                   resolvedTheme={resolvedTheme}
                   selected={selectedKey === key}
                   canRefresh={canUseActions && !entry.file.disabled}
-                  resetting={resettingQuotaName === getQuotaCacheKey(entry.file)}
-                  freeResets={freeResetsByKey.get(key) ?? 0}
+                  resetting={isSpendBlocked(resetEntries[key])}
+                  freeResets={tankByKey.get(key)?.freeResets ?? 0}
                   onRefresh={() => void refreshQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
-                  onReset={() => resetQuota(entry.file, QUOTA_ADAPTERS[entry.type])}
+                  onReset={() => {
+                    const tank = tankByKey.get(key);
+                    if (tank) spendOn(entry, tank, tightKeys.has(key));
+                  }}
                 />
               );
             })}

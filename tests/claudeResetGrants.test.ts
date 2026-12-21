@@ -74,8 +74,23 @@ describe('Claude reset grants', () => {
     ).toBeTrue();
   });
 
+  test('holds back a grant that only works at the limit, and only when Anthropic says so', () => {
+    const block = {
+      eligible: true,
+      next_grant_id: 'grant_ok',
+      grants: [{ id: 'grant_ok', resets_left: 1, use_requires_limit: true }],
+    };
+    const blocked = parseClaudeResetGrants({ ...block, at_limit: false });
+    expect(blocked?.needsLimit).toBeTrue();
+    expect(canResetClaudeQuota({ resetGrants: blocked }, NOW)).toBeFalse();
+    for (const at_limit of [true, undefined]) {
+      const grants = parseClaudeResetGrants({ ...block, at_limit });
+      expect(canResetClaudeQuota({ resetGrants: grants }, NOW)).toBeTrue();
+    }
+  });
+
   test('wires the reset action into the Claude quota adapter', () => {
-    expect(CLAUDE_CONFIG.resetQuota).toBeFunction();
+    expect(CLAUDE_CONFIG.spendReset).toBeFunction();
     expect(
       CLAUDE_CONFIG.canResetQuota?.({
         status: 'success',

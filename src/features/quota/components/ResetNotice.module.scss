@@ -1,0 +1,99 @@
+@use '../tankTokens' as *;
+
+.progress {
+  @include tank-tokens;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+
+  i {
+    width: 14px;
+    height: 14px;
+    border: 2px solid color-mix(in srgb, var(--tank-token) 30%, transparent);
+    border-top-color: var(--tank-token);
+    border-radius: 50%;
+    animation: reset-spin 0.9s linear infinite;
+  }
+}
+
+@keyframes reset-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.notice {
+  @include tank-tokens;
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--tank-low) 13%, transparent);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.45;
+
+  p {
+    margin: 0;
+    max-width: 68ch;
+  }
+}
+
+.notice .detail {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.retry,
+.dismiss {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--border-primary);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--tank-focus);
+    outline-offset: 2px;
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+}
+
+.retry {
+  border-color: transparent;
+  background: var(--text-primary);
+  color: var(--bg-secondary);
+}
+
+@media (max-width: 760px) {
+  .retry,
+  .dismiss {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress i {
+    animation: none;
+  }
+}

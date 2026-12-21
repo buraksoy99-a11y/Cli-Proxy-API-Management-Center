@@ -1,0 +1,391 @@
+@use '../../../styles/mixins' as *;
+@use '../tankTokens' as *;
+
+/* Same yard as the tank farm: this is the farm's workshop. */
+.panel {
+  @include tank-tokens;
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--tank-yard-line);
+  border-radius: 22px;
+  background: linear-gradient(180deg, var(--tank-yard-top), var(--tank-yard-bottom));
+  color: var(--tank-ink);
+
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+
+  h2 {
+    margin: 0;
+    font: 700 24px/1.05 $tank-display;
+  }
+}
+
+.checking,
+.hint {
+  margin: 0;
+  color: var(--tank-muted);
+  font-size: 13px;
+}
+
+.hint {
+  max-width: 68ch;
+}
+
+/* ---------- held-back accounts ---------- */
+
+.row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 6px 16px;
+  align-items: center;
+  padding: 16px 0;
+  border-top: 1px solid var(--tank-yard-line);
+}
+
+.gauge {
+  position: relative;
+  display: grid;
+  align-self: start;
+  place-items: center;
+  width: 34px;
+  height: 54px;
+  overflow: hidden;
+  border: 2px solid var(--tank-glass-hi);
+  border-radius: 9px;
+
+  i {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    background: currentColor;
+    transition: height 1.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+    @include tone-fill;
+  }
+
+  svg {
+    position: relative;
+    padding: 3px;
+    box-sizing: content-box;
+    border-radius: 50%;
+    background: var(--tank-yard-bottom);
+    color: var(--tank-low);
+  }
+}
+
+.main {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.account {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover .name {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
+.icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--tank-chip);
+  font-size: 12px;
+  font-weight: 700;
+
+  img {
+    width: 15px;
+    height: 15px;
+    object-fit: contain;
+  }
+}
+
+.name {
+  font-size: 15.5px;
+  font-weight: 600;
+  @include text-ellipsis;
+}
+
+.state {
+  color: var(--tank-low);
+  font-size: 13px;
+  font-weight: 600;
+
+  &[data-kind='low'] {
+    color: color-mix(in srgb, var(--tank-mid) 80%, var(--tank-ink));
+  }
+}
+
+.facts {
+  display: grid;
+  gap: 3px;
+  font-size: 13.5px;
+  line-height: 1.45;
+
+  li {
+    display: grid;
+    grid-template-columns: 13px minmax(0, 1fr);
+    gap: 8px;
+    align-items: baseline;
+  }
+
+  strong {
+    font-weight: 600;
+  }
+}
+
+.lockIcon {
+  align-self: start;
+  margin-top: 3px;
+  color: var(--tank-low);
+}
+
+.dot {
+  justify-self: center;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  @include tone-fill;
+
+  &[data-tone='rest'] {
+    color: var(--tank-low);
+  }
+}
+
+.models {
+  overflow-wrap: anywhere;
+}
+
+.reason {
+  color: var(--tank-muted);
+}
+
+/* ---------- actions ---------- */
+
+.side {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  max-width: 340px;
+
+  &:empty {
+    display: none;
+  }
+}
+
+.resets {
+  margin: 0;
+  color: color-mix(in srgb, var(--tank-token) 82%, var(--tank-ink));
+  font-size: 13px;
+  font-weight: 600;
+  text-align: right;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.spend,
+.unlock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  &:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+}
+
+/* Violet means "uses up a reset", here as everywhere on the page. */
+.spend {
+  background: var(--tank-token);
+  color: var(--tank-token-ink);
+
+  &[data-quiet] {
+    border-color: color-mix(in srgb, var(--tank-token) 55%, transparent);
+    background: transparent;
+    color: var(--tank-ink);
+  }
+}
+
+.unlock {
+  background: var(--tank-ink);
+  color: var(--tank-yard-top);
+
+  &[data-quiet] {
+    border-color: var(--tank-glass-hi);
+    background: transparent;
+    color: var(--tank-ink);
+  }
+}
+
+.account,
+.spend,
+.unlock,
+.other summary {
+  &:focus-visible {
+    outline: 2px solid var(--tank-focus);
+    outline-offset: 2px;
+  }
+}
+
+/* ---------- resets on healthy accounts ---------- */
+
+.spare {
+  display: grid;
+  gap: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--tank-yard-line);
+
+  h3 {
+    margin: 0;
+    color: var(--tank-muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 4px 16px;
+    align-items: center;
+    min-height: 46px;
+  }
+}
+
+.other {
+  padding-top: 12px;
+  border-top: 1px solid var(--tank-yard-line);
+  color: var(--tank-muted);
+  font-size: 13px;
+
+  summary {
+    cursor: pointer;
+  }
+
+  > ul {
+    display: grid;
+    gap: 10px;
+    margin-top: 10px;
+    color: var(--tank-ink);
+  }
+}
+
+@media (max-width: 760px) {
+  .panel {
+    padding: 18px 14px;
+  }
+
+  .row {
+    grid-template-columns: 34px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+
+  .side {
+    grid-column: 1 / -1;
+    justify-items: stretch;
+    max-width: none;
+  }
+
+  .resets {
+    text-align: left;
+  }
+
+  .actions {
+    display: grid;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+  }
+
+  .spend,
+  .unlock {
+    min-height: 44px;
+    padding: 0 12px;
+    white-space: normal;
+  }
+
+  .spare li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 8px 0;
+
+    .resets {
+      grid-row: 2;
+      font-weight: 500;
+    }
+
+    .spend {
+      grid-row: 1 / span 2;
+      grid-column: 2;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gauge i {
+    transition: none;
+  }
+
+  .spend:active,
+  .unlock:active {
+    transform: none;
+  }
+}

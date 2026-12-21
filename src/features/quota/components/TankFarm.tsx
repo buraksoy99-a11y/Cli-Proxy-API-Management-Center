@@ -14,6 +14,7 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
+import { IconLock } from '@/components/ui/icons';
 import type { ResolvedTheme } from '@/types';
 import { prefersReducedMotion } from '@/hooks/motion';
 import {
@@ -217,6 +218,14 @@ function tankMeta(tank: TankModel, nowMs: number, t: TFunction): { text: string;
   if (tank.status === 'error') return { text: t('quota_tank.tank_failed'), tone: 'bad' };
   if (tank.status === 'idle') return { text: t('quota_tank.tank_idle') };
   if (tank.status === 'loading') return { text: t('quota_tank.tank_loading') };
+  if (tank.lockedUntilMs !== null && tank.lockedUntilMs > nowMs) {
+    return {
+      text: t('quota_tank.tank_locked', {
+        time: formatTankDuration(t, tank.lockedUntilMs - nowMs),
+      }),
+      tone: 'bad',
+    };
+  }
   if (tank.resting) return { text: t('quota_tank.tank_resting'), tone: 'bad' };
   if (tank.level !== null && tank.level < 20 && tank.levelResetMs !== null) {
     return {
@@ -312,6 +321,11 @@ function TankTile({
             title={t('quota_tank.tank_free_resets', { count: tank.freeResets })}
           >
             {tank.freeResets}
+          </span>
+        )}
+        {tank.lockedUntilMs !== null && tank.lockedUntilMs > nowMs && (
+          <span className={styles.lock} aria-hidden="true">
+            <IconLock size={13} />
           </span>
         )}
         <TankArt tank={tank} nowMs={nowMs} svgId={svgId} entering={entering} t={t} />

@@ -455,6 +455,21 @@ export const authFilesApi = {
     });
   },
 
+  /**
+   * Makes the proxy forget the quota lock it put on one account after a 429, so
+   * the account is used again at once. Spends nothing. Locks with another cause
+   * (a lost login, an unsupported model) keep their deadline.
+   */
+  clearQuotaLock: async (authIndex: string): Promise<void> => {
+    const result = await apiClient.post<{ status?: unknown; auth_index?: unknown } | undefined>(
+      '/reset-quota',
+      { auth_index: authIndex }
+    );
+    if (result?.status !== 'ok' || result.auth_index !== authIndex) {
+      throw new Error('Unexpected reset-quota response');
+    }
+  },
+
   uploadFiles: async (files: File[]): Promise<AuthFileBatchUploadResult> => {
     const requestedNames = files.map((file) => file.name);
     if (requestedNames.length === 0) {

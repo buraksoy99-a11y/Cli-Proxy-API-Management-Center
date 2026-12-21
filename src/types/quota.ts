@@ -140,10 +140,12 @@ export interface ClaudeResetGrantPayload {
   clears?: string[];
   paused?: boolean;
   usable_now?: boolean;
+  use_requires_limit?: boolean;
 }
 
 export interface ClaudeResetGrantsPayload {
   eligible?: boolean;
+  at_limit?: boolean;
   next_grant_id?: string | null;
   cooldown_until?: string | null;
   grants?: ClaudeResetGrantPayload[] | null;
@@ -154,6 +156,8 @@ export interface ClaudeResetGrants {
   nextGrantId: string | null;
   expiresAt: string | null;
   cooldownUntil: string | null;
+  /** Anthropic only accepts this reset once the account has hit a limit. */
+  needsLimit?: boolean;
 }
 
 export interface ClaudeProfileResponse {
@@ -200,6 +204,7 @@ export interface ClaudeQuotaState {
   extraUsage?: ClaudeExtraUsage | null;
   planType?: string | null;
   resetGrants?: ClaudeResetGrants | null;
+  resetsUnknown?: boolean;
   error?: string;
   errorStatus?: number;
 }

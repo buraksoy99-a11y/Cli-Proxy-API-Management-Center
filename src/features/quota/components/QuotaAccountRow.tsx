@@ -60,7 +60,7 @@ export const QuotaAccountRow = forwardRef<HTMLElement, QuotaAccountRowProps>(
     const typeLabel = getTypeLabel(t, entry.type);
     const showReset =
       status === 'success' &&
-      Boolean(adapter.resetQuota) &&
+      Boolean(adapter.spendReset) &&
       quota !== undefined &&
       Boolean(adapter.canResetQuota?.(quota));
 
@@ -125,10 +125,10 @@ export const QuotaAccountRow = forwardRef<HTMLElement, QuotaAccountRowProps>(
               className={styles.reset}
               onClick={props.onReset}
               disabled={!canRefresh || loading || resetting}
-              title={t(`${adapter.i18nPrefix}.reset_button`)}
+              title={t('quota_reset.spend_button')}
             >
               <span className={styles.resetDot} aria-hidden="true" />
-              {t(`${adapter.i18nPrefix}.reset_button`)}
+              {t('quota_reset.spend_button')}
               {freeResets > 0 && <b>{freeResets}</b>}
             </button>
           )}

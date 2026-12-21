@@ -37,6 +37,8 @@ import {
   isDisabledAuthFile,
 } from '@/utils/quota';
 import { normalizeAuthIndex } from '@/utils/authIndex';
+import { isRecord } from '@/utils/helpers';
+import { createSpendLedger, ResetOutcomeUnknownError, sendSpend } from '../../spendRequest';
 import type { QuotaProviderData } from '../types';
 
 const CODEX_OPTIONAL_REQUEST_TIMEOUT_MS = 8000;
@@ -454,48 +456,50 @@ const fetchCodexQuota = async (file: AuthFileItem, t: TFunction): Promise<CodexQ
   };
 };
 
-const createCodexRedeemRequestId = (): string => {
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
-  }
+const codexSpends = createSpendLedger<object>();
 
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
-    const value = Math.floor(Math.random() * 16);
-    const segment = char === 'x' ? value : (value & 0x3) | 0x8;
-    return segment.toString(16);
-  });
-};
+/** Answers that prove nothing was spent, with the text to show for each. */
+const CODEX_SPEND_REFUSALS = new Map([
+  ['nothing_to_reset', 'codex_quota.reset_not_limited'],
+  ['no_credit', 'codex_quota.reset_unavailable'],
+]);
 
-const consumeCodexRateLimitResetCredit = async (
-  file: AuthFileItem,
-  t: TFunction
-): Promise<void> => {
-  const rawAuthIndex = file['auth_index'] ?? file.authIndex;
-  const authIndex = normalizeAuthIndex(rawAuthIndex);
+const spendCodexReset = async (file: AuthFileItem, t: TFunction): Promise<void> => {
+  const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
   if (!authIndex) {
     throw new Error(t('codex_quota.missing_auth_index'));
   }
 
-  const requestHeader = buildCodexRequestHeader(file);
+  const replay = codexSpends.pending(authIndex);
+  const request = replay ?? codexSpends.open(authIndex, {});
+  // Refusing a replay says nothing about the first, unanswered request.
+  const refuse = (message: string) => {
+    codexSpends.settle(authIndex);
+    return replay ? new ResetOutcomeUnknownError(message) : new Error(message);
+  };
 
-  const result = await apiCallApi.request({
-    authIndex,
-    method: 'POST',
-    url: CODEX_RATE_LIMIT_RESET_CREDITS_CONSUME_URL,
-    header: requestHeader,
-    data: JSON.stringify({
-      redeem_request_id: createCodexRedeemRequestId(),
-    }),
-  });
+  const { result, refused } = await sendSpend(
+    () =>
+      apiCallApi.request({
+        authIndex,
+        method: 'POST',
+        url: CODEX_RATE_LIMIT_RESET_CREDITS_CONSUME_URL,
+        header: buildCodexRequestHeader(file),
+        data: JSON.stringify({ redeem_request_id: request.requestId }),
+      }),
+    getApiCallErrorMessage
+  );
+  if (refused !== null) throw refuse(refused);
 
-  if (result.statusCode < 200 || result.statusCode >= 300) {
-    throw createStatusError(getApiCallErrorMessage(result), result.statusCode);
+  // A 200 is not enough: `code` says whether a credit was really redeemed.
+  const code = isRecord(result.body) ? normalizeStringValue(result.body.code) : null;
+  if (code === 'reset' || code === 'already_redeemed') {
+    codexSpends.settle(authIndex);
+    return;
   }
-};
-
-const resetCodexQuota = async (file: AuthFileItem, t: TFunction): Promise<CodexQuotaData> => {
-  await consumeCodexRateLimitResetCredit(file, t);
-  return fetchCodexQuota(file, t);
+  const refusal = CODEX_SPEND_REFUSALS.get(code ?? '');
+  if (refusal) throw refuse(t(refusal));
+  throw new ResetOutcomeUnknownError(code ?? t('common.unknown_error'));
 };
 
 export const CODEX_CONFIG: QuotaProviderData<CodexQuotaState, CodexQuotaData> = {
@@ -503,7 +507,7 @@ export const CODEX_CONFIG: QuotaProviderData<CodexQuotaState, CodexQuotaData> = 
   i18nPrefix: 'codex_quota',
   filterFn: (file) => isCodexFile(file) && !isDisabledAuthFile(file),
   fetchQuota: fetchCodexQuota,
-  resetQuota: resetCodexQuota,
+  spendReset: spendCodexReset,
   canResetQuota: (quota) => (quota.rateLimitResetCreditsAvailableCount ?? 0) > 0,
   storeSelector: (state) => state.codexQuota,
   storeSetter: 'setCodexQuota',
