@@ -1,8 +1,9 @@
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   captureQuotaCacheGeneration,
   commitIfQuotaCacheCurrent,
+  useAuthStore,
   useNotificationStore,
   useQuotaStore,
 } from '@/stores';
@@ -10,12 +11,20 @@ import type { AuthFileItem } from '@/types';
 import { getStatusFromError, resolveQuotaErrorMessage } from '@/utils/quota';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import { isRuntimeOnlyAuthFile, type QuotaProviderType } from '@/features/authFiles/constants';
+import { useNow } from '@/hooks/useNow';
 import { Button } from '@/components/ui/Button';
 import { IconRefreshCw } from '@/components/ui/icons';
 import { bindQuotaClasses } from '@/features/quota/types';
 import { ResetNotice } from '@/features/quota/components/ResetNotice';
-import { useResetActions } from '@/features/quota/hooks/useResetActions';
-import { isSpendBlocked, resetKeyOf, useResetStore } from '@/features/quota/resetFlow';
+import {
+  useResetActions,
+  useSettleUnclear,
+  useSpendStatus,
+} from '@/features/quota/hooks/useResetActions';
+import { readLocks, wholeLockKind } from '@/features/quota/locks';
+import { recordKeyOf } from '@/features/quota/resetActions';
+import { resetKeyOf, useResetStore } from '@/features/quota/resetFlow';
+import { spendGuard } from '@/features/quota/spendGuard';
 import { QUOTA_ADAPTERS, type QuotaCardState } from '@/features/quota/providers';
 import styles from './AuthFileQuota.module.scss';
 
@@ -48,9 +57,9 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
   const resetEntry = useResetStore((state) => state.entries[resetKey]);
   const dismissReset = useResetStore((state) => state.dismiss);
   const resettingQuota = Boolean(resetEntry?.phase);
-  const { spendReset, unlock } = useResetActions({
+  const { spendReset, unlock, recheck } = useResetActions({
     disabled: disableControls || isRuntimeOnlyAuthFile(file),
-    onFinished: onResetFinished,
+    refreshList: onResetFinished,
   });
 
   const storedQuota = useQuotaStore((state) => {
@@ -65,6 +74,10 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
     return assertNever(quotaType);
   });
   const quota = storedQuota;
+  const spendStatus = useSpendStatus()(file, adapter, quota);
+  const spendNote = spendStatus.note;
+  const waiting = useMemo(() => [{ file, adapter, note: spendNote }], [adapter, file, spendNote]);
+  useSettleUnclear(waiting, recheck);
 
   const updateQuotaState = useQuotaStore(
     (state) => state[adapter.storeSetter] as unknown as QuotaMapUpdater
@@ -118,9 +131,12 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
   ]);
 
   const quotaStatus = quota?.status ?? 'idle';
+  const lockKind = wholeLockKind(readLocks(file, useNow()));
+  // A dead login or a non-quota block stays, whatever a reset does.
+  const beyondReset = lockKind === 'login' || lockKind === 'blocked';
   const canRefreshQuota = !disableControls && !file.disabled && !resettingQuota;
   const canUseResetQuota =
-    canRefreshQuota && quotaStatus !== 'loading' && !isSpendBlocked(resetEntry);
+    canRefreshQuota && quotaStatus !== 'loading' && !spendStatus.blocked && !beyondReset;
   const showResetQuotaAction = quota !== undefined && Boolean(adapter.canResetQuota?.(quota));
   const resetQuotaAction =
     adapter.spendReset && showResetQuotaAction ? (
@@ -191,9 +207,14 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
       )}
       <ResetNotice
         entry={resetEntry}
+        note={spendNote}
         disabled={disableControls}
-        onRetryUnlock={() => unlock(file, adapter)}
-        onDismiss={() => dismissReset(resetKey)}
+        onUnlock={() => unlock(file, adapter)}
+        onRecheck={() => recheck(file, adapter)}
+        onDismiss={() => {
+          dismissReset(resetKey);
+          spendGuard.markSeen(recordKeyOf(useAuthStore.getState().apiBase, adapter, file));
+        }}
       />
     </div>
   );

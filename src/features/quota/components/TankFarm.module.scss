@@ -192,11 +192,11 @@
   font-size: 12px;
 
   &[data-tone='warn'] {
-    color: var(--tank-mid);
+    color: var(--tank-mid-text);
   }
 
   &[data-tone='bad'] {
-    color: var(--tank-low);
+    color: var(--tank-low-text);
   }
 }
 

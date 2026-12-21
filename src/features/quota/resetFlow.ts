@@ -1,15 +1,16 @@
 /**
- * Reset flow: spend at most one reset, then release the proxy's own lock.
+ * Reset flow: spend at most one reset, release the account's lock, then read
+ * the account again.
  *
  * After a 429 the proxy keeps an account out of rotation until its stored
  * deadline, whatever the provider says since. A reset spent upstream therefore
- * only helps once that lock is cleared too, so the two steps are one flow here.
+ * only helps once that lock is cleared too, so the steps are one flow here.
  *
  * Rules this module owns (tested in tests/quotaResetFlow.test.ts):
  * - the lock is cleared after every confirmed spend, and never after a failed one;
  * - a failed clear is its own outcome, and retrying it only clears;
- * - while that outcome is open the account cannot spend another reset;
- * - one operation per account at a time.
+ * - whether a spend may start is decided by spendGuard, not by what is on screen;
+ * - one operation per account at a time, and it reports only to its own session.
  */
 
 import { create } from 'zustand';
@@ -17,39 +18,78 @@ import { useQuotaStore } from '@/stores/useQuotaStore';
 import type { AuthFileItem } from '@/types';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import type { QuotaProviderType } from './providers/types';
-import { messageOf, ResetOutcomeUnknownError } from './spendRequest';
+import { spendGuard, type AccountRead } from './spendGuard';
+import {
+  messageOf,
+  ResetOutcomeUnknownError,
+  ResetRefusedError,
+  type SpendRequest,
+} from './spendRequest';
 
-export type ResetMode = 'spend' | 'unlock';
-export type ResetPhase = 'spending' | 'unlocking';
+/** `check` only re-reads the account, to settle an attempt with an unclear end. */
+export type ResetMode = 'spend' | 'unlock' | 'check';
+export type ResetPhase = 'spending' | 'unlocking' | 'checking';
+
+/** `unknown`: the proxy accepted the unlock, but the account could not be looked up after. */
+export type LockCheck = 'clear' | 'held' | 'unknown';
+
+export type NotSpentReason =
+  /** The provider said no, for a reason it named (translated message). */
+  | 'refused'
+  /** The attempt failed before or at the provider (raw message). */
+  | 'failed'
+  /** Something else happened to this account first; nothing was sent. */
+  | 'changed'
+  /** The browser does not let the panel keep its record; nothing was sent. */
+  | 'no_storage';
 
 export type ResetOutcome =
-  | { kind: 'done'; spent: boolean }
+  | { kind: 'done'; spent: boolean; lock: LockCheck }
   /** `spent` tells whether a reset was used before the lock refused to clear. */
   | { kind: 'lock_failed'; spent: boolean; message: string }
-  | { kind: 'spend_failed'; message: string }
-  | { kind: 'spend_unknown'; message: string }
+  | { kind: 'not_spent'; reason: NotSpentReason; message: string }
+  /** Sent, but nobody knows whether it counted. The guard holds the account. */
+  | { kind: 'unclear' }
+  | { kind: 'checked' }
   /** The panel was connected to another proxy meanwhile; nothing more was sent. */
   | { kind: 'stale' };
 
+/** Outcomes the account keeps showing until the user closes them. */
+export type ShownOutcome = Extract<ResetOutcome, { kind: 'lock_failed' | 'not_spent' }>;
+
 export interface ResetEntry {
+  /** The operation that owns this entry; only it may change it. */
+  run: number;
   phase: ResetPhase | null;
-  /** Only outcomes the user still has to know about; success clears the entry. */
-  outcome: Exclude<ResetOutcome, { kind: 'done' } | { kind: 'stale' }> | null;
+  outcome: ShownOutcome | null;
 }
 
 export interface ResetSteps {
-  spend: () => Promise<void>;
+  /** The account's record in spendGuard. Bound to the proxy the flow began with. */
+  recordKey: string;
+  /** What the panel knows about the account at this moment. */
+  read: () => AccountRead;
+  spend: (request: SpendRequest) => Promise<void>;
   unlock: () => Promise<unknown>;
+  /** Asks the proxy whether the lock is really gone; null when it cannot tell. */
+  lockHeld: () => Promise<boolean | null>;
+  /** Re-reads the account list on screen. Must not reject. */
+  refreshList: () => Promise<void>;
+  /** Drops every quota read of this account that is still under way. */
+  dropReads: () => void;
+  /** Reads the quota again. `keepOld` leaves the shown numbers if that fails. */
+  reread: (keepOld: boolean) => Promise<void>;
   /** False once the panel talks to a different proxy than when the flow began. */
   isCurrent: () => boolean;
 }
 
 interface ResetStore {
   entries: Record<string, ResetEntry>;
-  /** Resolves null when refused: already running, or a spent reset awaits its unlock. */
+  /** Resolves null when another operation is running on the account. */
   run: (key: string, mode: ResetMode, steps: ResetSteps) => Promise<ResetOutcome | null>;
+  /** Closes the message. Never changes whether a reset may be spent. */
   dismiss: (key: string) => void;
-  /** Forget everything: the panel now talks to another proxy. */
+  /** Forget everything on screen: the panel now talks to another proxy. */
   clear: () => void;
 }
 
@@ -57,8 +97,96 @@ interface ResetStore {
 export const resetKeyOf = (type: QuotaProviderType, file: AuthFileItem): string =>
   `${type}:${getQuotaCacheKey(file)}`;
 
-export const isSpendBlocked = (entry: ResetEntry | undefined): boolean =>
-  Boolean(entry?.phase) || (entry?.outcome?.kind === 'lock_failed' && entry.outcome.spent);
+const FIRST_PHASE: Record<ResetMode, ResetPhase> = {
+  spend: 'spending',
+  unlock: 'unlocking',
+  check: 'checking',
+};
+
+type SpendResult = { kind: 'spent' } | Extract<ResetOutcome, { kind: 'not_spent' | 'unclear' }>;
+
+async function spendOnce(steps: ResetSteps): Promise<SpendResult> {
+  const { recordKey } = steps;
+  const claim = await spendGuard.claim(recordKey, steps.read());
+  if (claim.status === 'blocked') return { kind: 'not_spent', reason: 'changed', message: '' };
+  if (claim.status === 'no_storage') {
+    return { kind: 'not_spent', reason: 'no_storage', message: '' };
+  }
+  const { id, previous } = claim;
+  let lostSlot = false;
+  // Numbers requested before the spend must not land after it.
+  steps.dropReads();
+  try {
+    await steps.spend({
+      requestId: id,
+      assertMaySpend: () => {
+        lostSlot = !steps.isCurrent() || !spendGuard.arm(recordKey, id);
+        if (lostSlot) throw new Error('Spend cancelled before sending');
+      },
+    });
+  } catch (error) {
+    if (error instanceof ResetOutcomeUnknownError) {
+      spendGuard.settleUnclear(recordKey, id, error.message, error.answered);
+      return { kind: 'unclear' };
+    }
+    spendGuard.release(recordKey, id, previous);
+    if (lostSlot) return { kind: 'not_spent', reason: 'changed', message: '' };
+    return {
+      kind: 'not_spent',
+      reason: error instanceof ResetRefusedError ? 'refused' : 'failed',
+      message: messageOf(error),
+    };
+  }
+  spendGuard.settleSpent(recordKey, id);
+  return { kind: 'spent' };
+}
+
+async function execute(
+  mode: ResetMode,
+  steps: ResetSteps,
+  setPhase: (phase: ResetPhase) => void
+): Promise<ResetOutcome> {
+  const reread = async (keepOld: boolean) => {
+    setPhase('checking');
+    steps.dropReads();
+    await Promise.all([steps.reread(keepOld), steps.refreshList()]);
+  };
+
+  if (mode === 'check') {
+    await reread(false);
+    return { kind: 'checked' };
+  }
+
+  if (mode === 'spend') {
+    const result = await spendOnce(steps);
+    if (!steps.isCurrent()) return { kind: 'stale' };
+    if (result.kind !== 'spent') {
+      await reread(result.kind === 'not_spent');
+      return result;
+    }
+    setPhase('unlocking');
+  }
+
+  const spent = mode === 'spend' || spendGuard.owesUnlock(steps.recordKey);
+  let failure: string | null = null;
+  try {
+    await steps.unlock();
+  } catch (error) {
+    failure = messageOf(error);
+  }
+  spendGuard.noteUnlock(steps.recordKey, failure);
+  if (!steps.isCurrent()) return { kind: 'stale' };
+
+  const [held] = await Promise.all([
+    failure === null ? steps.lockHeld() : null,
+    // The account stays blocked until these numbers are in.
+    mode === 'spend' ? reread(false) : steps.refreshList(),
+  ]);
+  if (failure !== null) return { kind: 'lock_failed', spent, message: failure };
+  return { kind: 'done', spent, lock: held === null ? 'unknown' : held ? 'held' : 'clear' };
+}
+
+let runs = 0;
 
 export const useResetStore = create<ResetStore>((set, get) => {
   const write = (key: string, entry: ResetEntry | null) =>
@@ -69,50 +197,33 @@ export const useResetStore = create<ResetStore>((set, get) => {
       return { entries };
     });
 
-  const execute = async (
-    key: string,
-    mode: ResetMode,
-    spentBefore: boolean,
-    steps: ResetSteps
-  ): Promise<ResetOutcome> => {
-    if (mode === 'spend') {
-      write(key, { phase: 'spending', outcome: null });
-      try {
-        await steps.spend();
-      } catch (error) {
-        const kind = error instanceof ResetOutcomeUnknownError ? 'spend_unknown' : 'spend_failed';
-        return { kind, message: messageOf(error) };
-      }
-    }
-    const spent = mode === 'spend' || spentBefore;
-    if (!steps.isCurrent()) return { kind: 'stale' };
-    write(key, { phase: 'unlocking', outcome: null });
-    try {
-      await steps.unlock();
-    } catch (error) {
-      return { kind: 'lock_failed', spent, message: messageOf(error) };
-    }
-    return { kind: 'done', spent };
-  };
-
   return {
     entries: {},
     run: async (key, mode, steps) => {
-      const previous = get().entries[key];
-      if (previous?.phase) return null;
-      if (mode === 'spend' && isSpendBlocked(previous)) return null;
-      const spentBefore = previous?.outcome?.kind === 'lock_failed' && previous.outcome.spent;
+      const before = get().entries[key];
+      if (before?.phase) return null;
+      const run = ++runs;
+      // Another session may have its own entry under this key by now.
+      const own = (entry: ResetEntry | null) => {
+        if (get().entries[key]?.run === run) write(key, entry);
+      };
+      write(key, { run, phase: FIRST_PHASE[mode], outcome: null });
 
-      const outcome = await execute(key, mode, spentBefore, steps);
-      // Never report one proxy's result on another proxy's account of the same name.
-      if (!steps.isCurrent()) {
-        write(key, null);
-        return { kind: 'stale' };
+      let outcome: ResetOutcome;
+      try {
+        outcome = await execute(mode, steps, (phase) => own({ run, phase, outcome: null }));
+      } catch (error) {
+        own(null);
+        throw error;
       }
-      write(
-        key,
-        outcome.kind === 'done' || outcome.kind === 'stale' ? null : { phase: null, outcome }
-      );
+      if (!steps.isCurrent()) outcome = { kind: 'stale' };
+      const shown =
+        outcome.kind === 'lock_failed' || outcome.kind === 'not_spent'
+          ? outcome
+          : outcome.kind === 'checked' && before?.outcome?.kind === 'lock_failed'
+            ? before.outcome
+            : null;
+      own(shown && { run, phase: null, outcome: shown });
       return outcome;
     },
     dismiss: (key) => {
@@ -122,7 +233,7 @@ export const useResetStore = create<ResetStore>((set, get) => {
   };
 });
 
-// Outcomes belong to one connection; drop them when the panel connects elsewhere.
+// Entries belong to one connection; drop them when the panel connects elsewhere.
 useQuotaStore.subscribe((state, previous) => {
   if (state.cacheGeneration !== previous.cacheGeneration) useResetStore.getState().clear();
 });

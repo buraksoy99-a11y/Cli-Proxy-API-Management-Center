@@ -9,6 +9,7 @@ import type { ComponentType } from 'react';
 import type { TFunction } from 'i18next';
 import { useQuotaStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
+import type { SpendRequest } from '../spendRequest';
 import type { QuotaBodyProps } from '../types';
 import type { QuotaProviderType, QuotaStore } from './types';
 import { ANTIGRAVITY_CONFIG } from './antigravity/data';
@@ -31,6 +32,8 @@ export interface QuotaCardState {
   status: 'idle' | 'loading' | 'success' | 'error';
   error?: string;
   errorStatus?: number;
+  /** When the read behind a loaded state began. Older reads cannot settle a spend. */
+  readStartedAt?: number;
 }
 
 export interface QuotaAdapter {
@@ -38,8 +41,9 @@ export interface QuotaAdapter {
   i18nPrefix: string;
   filterFn: (file: AuthFileItem) => boolean;
   fetchQuota: (file: AuthFileItem, t: TFunction) => Promise<unknown>;
-  spendReset?: (file: AuthFileItem, t: TFunction) => Promise<void>;
+  spendReset?: (file: AuthFileItem, t: TFunction, request: SpendRequest) => Promise<void>;
   canResetQuota?: (quota: QuotaCardState) => boolean;
+  countResets?: (quota: QuotaCardState) => number | null;
   storeSelector: (state: QuotaStore) => Record<string, QuotaCardState>;
   storeSetter: keyof QuotaStore;
   buildLoadingState: () => QuotaCardState;
@@ -48,17 +52,31 @@ export interface QuotaAdapter {
   Body: ComponentType<QuotaBodyProps<QuotaCardState>>;
 }
 
+/** Stamps every successful state with the moment its read began, for all callers alike. */
+const adapt = (config: unknown, Body: unknown): QuotaAdapter => {
+  const base = config as QuotaAdapter;
+  return {
+    ...base,
+    fetchQuota: async (file, t) => {
+      const startedAt = Date.now();
+      return { data: await base.fetchQuota(file, t), startedAt };
+    },
+    buildSuccessState: (read) => {
+      const { data, startedAt } = read as { data: unknown; startedAt: number };
+      return { ...base.buildSuccessState(data), readStartedAt: startedAt };
+    },
+    Body: Body as QuotaAdapter['Body'],
+  };
+};
+
 export const QUOTA_ADAPTERS: Record<QuotaProviderType, QuotaAdapter> = {
-  antigravity: {
-    ...ANTIGRAVITY_CONFIG,
-    Body: AntigravityQuotaBody,
-  } as unknown as QuotaAdapter,
-  claude: { ...CLAUDE_CONFIG, Body: ClaudeQuotaBody } as unknown as QuotaAdapter,
-  codex: { ...CODEX_CONFIG, Body: CodexQuotaBody } as unknown as QuotaAdapter,
-  devin: { ...DEVIN_CONFIG, Body: DevinQuotaBody } as unknown as QuotaAdapter,
-  kimi: { ...KIMI_CONFIG, Body: KimiQuotaBody } as unknown as QuotaAdapter,
-  meta: { ...META_CONFIG, Body: MetaQuotaBody } as unknown as QuotaAdapter,
-  xai: { ...XAI_CONFIG, Body: XaiQuotaBody } as unknown as QuotaAdapter,
+  antigravity: adapt(ANTIGRAVITY_CONFIG, AntigravityQuotaBody),
+  claude: adapt(CLAUDE_CONFIG, ClaudeQuotaBody),
+  codex: adapt(CODEX_CONFIG, CodexQuotaBody),
+  devin: adapt(DEVIN_CONFIG, DevinQuotaBody),
+  kimi: adapt(KIMI_CONFIG, KimiQuotaBody),
+  meta: adapt(META_CONFIG, MetaQuotaBody),
+  xai: adapt(XAI_CONFIG, XaiQuotaBody),
 };
 
 export type QuotaMapUpdater = (

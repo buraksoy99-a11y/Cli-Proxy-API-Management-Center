@@ -21,7 +21,12 @@ const tank = (overrides: Partial<TankModel>): TankModel => ({
   weekly: 58,
   weeklyResetMs: NOW + 60 * H,
   freeResets: 0,
+  usable: 72,
+  usableResetMs: NOW + 2 * H,
   resting: false,
+  stopped: null,
+  lockedUntilMs: null,
+  partlyLocked: false,
   ...overrides,
 });
 
@@ -52,13 +57,15 @@ describe('tank farm rendering', () => {
         key: 'claude:r.json',
         shortName: 'yedek-2',
         level: 0,
+        usable: 0,
         resting: true,
-        levelResetMs: NOW + 78 * 60_000,
+        stopped: 'limit',
+        usableResetMs: NOW + 78 * 60_000,
       }),
     ]);
     expect(markup).toContain('text-anchor="middle"');
     expect(markup).toContain('x="54"');
-    expect(markup).toContain('1 sa 18 dk');
+    expect(markup).toContain('1\u00a0sa\u00a018\u00a0dk');
     expect(markup).toContain('sonra dolar');
     expect(markup).toContain('Dinleniyor');
     expect(markup).not.toContain('stroke-dasharray');
@@ -87,10 +94,15 @@ describe('tank farm rendering', () => {
         summary: {
           total: 3,
           working: 2,
-          resting: 1,
+          stopped: 1,
           failed: 0,
           pending: 0,
-          next: { key: 'claude:r.json', shortName: 'deneme', atMs: NOW + 36 * 60_000 },
+          next: {
+            key: 'claude:r.json',
+            provider: 'claude',
+            shortName: 'deneme',
+            atMs: NOW + 36 * 60_000,
+          },
           freeResets: 3,
           pools: [{ provider: 'claude', percent: 42, count: 3 }],
         },
@@ -100,9 +112,9 @@ describe('tank farm rendering', () => {
         onJump: () => {},
       })
     );
-    expect(markup).toContain('2 hesap çalışıyor, 1 hesap dinleniyor.');
-    expect(markup).toContain('deneme');
-    expect(markup).toContain('36 dk');
+    expect(markup).toContain('2 hesap çalışıyor, 1 hesap duruyor.');
+    expect(markup).toContain('En erken yenilenecek: ');
+    expect(markup).toContain('36\u00a0dk');
     expect(markup).toContain('3 bedava reset');
     expect(markup).toContain('%42');
   });

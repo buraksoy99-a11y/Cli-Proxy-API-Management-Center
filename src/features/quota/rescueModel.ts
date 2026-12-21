@@ -11,23 +11,14 @@
  */
 
 import type { AuthFileItem } from '@/types';
+import { readLocks, type AccountLock } from './locks';
 import type { QuotaProviderType } from './providers/types';
 import type { ResetEntry } from './resetFlow';
-import type { TankModel } from './tankModel';
+import type { SpendNote } from './spendGuard';
+import type { TankModel, TankStop } from './tankModel';
 
 /** Below this much left, an account counts as near its limit. */
 export const NEAR_LIMIT_PERCENT = 20;
-
-/** Lock causes POST /reset-quota clears; the proxy keeps every other deadline. */
-const CLEARABLE_REASONS = new Set(['quota', 'credential_quota', 'unknown']);
-
-export interface AccountLock {
-  /** null = the whole account. */
-  model: string | null;
-  reason: string;
-  untilMs: number;
-  clearable: boolean;
-}
 
 export interface TightLimit {
   id: string;
@@ -36,6 +27,8 @@ export interface TightLimit {
   labelParams?: Record<string, string | number>;
   remaining: number;
   resetMs: number | null;
+  /** Models this limit is for, by a pattern on their name; null = the whole account. */
+  models: RegExp | null;
 }
 
 export interface FreeResets {
@@ -55,12 +48,16 @@ export interface FreeResets {
 export type RescueKind =
   /** Every model is locked in the proxy. */
   | 'locked'
-  /** Some models are locked in the proxy. */
-  | 'partly_locked'
+  /** An account-wide limit is used up. */
+  | 'empty'
+  /** Shut for a reason no reset or unlock fixes. */
+  | 'blocked'
   /** The login is gone; no reset helps. */
   | 'login'
-  /** A limit is used up. */
-  | 'empty'
+  /** Some models are locked in the proxy; the rest work. */
+  | 'partly_locked'
+  /** The limit of one model family is used up; the rest work. */
+  | 'partly_empty'
   /** A limit is nearly used up. */
   | 'low'
   /** Nothing is wrong any more, but a finished action still has something to say. */
@@ -72,6 +69,8 @@ export interface RescueAccount {
   locks: AccountLock[];
   limits: TightLimit[];
   resets: FreeResets;
+  /** What an earlier attempt still has to say. */
+  note: SpendNote | null;
 }
 
 export interface RescueRow extends RescueAccount {
@@ -80,11 +79,35 @@ export interface RescueRow extends RescueAccount {
   canSpend: boolean;
   /** The action worth the emphasis, or null when nothing here helps. */
   primary: 'spend' | 'unlock' | null;
-  hint: 'unlock_is_enough' | 'unlock_wont_hold' | null;
+  hint: RescueHint | null;
 }
+
+export type RescueHint =
+  /** The locked models have room; clearing the lock is all it takes. */
+  | 'unlock_is_enough'
+  /** The account's limit is used up, so the lock would come right back. */
+  | 'unlock_wont_hold'
+  /** Only the locked models' own limit is used up. */
+  | 'unlock_wont_hold_models'
+  /** Some of the locked models have room, some do not. */
+  | 'unlock_helps_some'
+  /** The reset is already spent; only the lock is left. */
+  | 'only_unlock_left';
+
+/** Kinds that mean the account does no work at all, in step with TankStop. */
+const STOP_KINDS: Record<TankStop, RescueKind> = {
+  lock: 'locked',
+  limit: 'empty',
+  blocked: 'blocked',
+  login: 'login',
+};
+export const isStoppedKind = (kind: RescueKind) => Object.values(STOP_KINDS).includes(kind);
 
 export interface RescueModel {
   rows: RescueRow[];
+  /** Rows of accounts that do no work, and rows that only need a look. */
+  stopped: number;
+  attention: number;
   /** Healthy accounts that hold free resets, soonest to expire first. */
   spare: RescueAccount[];
   /** Model locks with a cause no reset fixes, on accounts not listed above. */
@@ -100,24 +123,13 @@ export interface RescueInput {
   file: AuthFileItem;
   provider: QuotaProviderType;
   quota: unknown;
+  /** Built with the same locks and login state, see buildTankModel. */
   tank: TankModel;
-  loginLost: boolean;
+  /** The provider would accept a reset now. */
   canSpend: boolean;
-}
-
-export function readLocks(file: AuthFileItem, nowMs: number): AccountLock[] {
-  const snapshot = file.cooldownSnapshot;
-  if (!snapshot?.records) return [];
-  return snapshot.records
-    .map((record): AccountLock => ({
-      model: record.scope === 'credential' ? null : (record.modelKey ?? null),
-      reason: record.reason,
-      // Anchored on receipt, so a proxy clock that is off cannot shift the countdown.
-      untilMs: snapshot.receivedAtMs + record.remainingSeconds * 1000,
-      clearable: CLEARABLE_REASONS.has(record.reason),
-    }))
-    .filter((lock) => lock.untilMs > nowMs)
-    .sort((a, b) => Number(a.model !== null) - Number(b.model !== null) || b.untilMs - a.untilMs);
+  /** An earlier attempt keeps spending off (spendGuard). */
+  spendBlocked: boolean;
+  note: SpendNote | null;
 }
 
 interface WindowLike {
@@ -129,21 +141,34 @@ interface WindowLike {
   resetAtMs?: number | null;
 }
 
-/** Limits that do not stop ordinary work: code review and per-feature Codex limits. */
-const isSideWindow = (provider: QuotaProviderType, id: string) =>
-  provider === 'codex' && !['five-hour', 'weekly', 'monthly'].includes(id);
+const ACCOUNT_WINDOWS = new Set(['five-hour', 'seven-day', 'weekly', 'monthly']);
+
+/**
+ * Claude's per-family weekly limits. Mythos counts towards the Fable limit: the
+ * proxy treats the two as one family, though Anthropic does not document it.
+ */
+const FAMILY_WINDOWS: Record<string, RegExp> = {
+  'seven-day-opus': /opus/i,
+  'seven-day-sonnet': /sonnet/i,
+  'seven-day-fable': /fable|mythos/i,
+};
 
 export function readTightLimits(
   provider: QuotaProviderType,
   quota: unknown,
-  tank: TankModel
+  tank: TankModel,
+  nowMs: number
 ): TightLimit[] {
   if (tank.status !== 'success') return [];
   let limits: TightLimit[];
   if (provider === 'claude' || provider === 'codex') {
     limits = ((quota as { windows?: WindowLike[] }).windows ?? []).flatMap((window) => {
-      if (!window.id || isSideWindow(provider, window.id)) return [];
-      if (typeof window.usedPercent !== 'number') return [];
+      if (!window.id || typeof window.usedPercent !== 'number') return [];
+      // Side limits (code review, cowork, single Codex features) stop no ordinary work.
+      const models = FAMILY_WINDOWS[window.id] ?? null;
+      if (!models && !ACCOUNT_WINDOWS.has(window.id)) return [];
+      // Past its refill time the window has started over since it was read.
+      if (typeof window.resetAtMs === 'number' && window.resetAtMs <= nowMs) return [];
       return [
         {
           id: window.id,
@@ -152,6 +177,7 @@ export function readTightLimits(
           labelParams: window.labelParams,
           remaining: Math.min(100, Math.max(0, 100 - window.usedPercent)),
           resetMs: window.resetAtMs ?? null,
+          models,
         },
       ];
     });
@@ -160,7 +186,7 @@ export function readTightLimits(
       { id: 'level', remaining: tank.level, resetMs: tank.levelResetMs },
       { id: 'weekly', remaining: tank.weekly, resetMs: tank.weeklyResetMs },
     ].flatMap(({ id, remaining, resetMs }) =>
-      remaining === null ? [] : [{ id, label: null, remaining, resetMs }]
+      remaining === null ? [] : [{ id, label: null, remaining, resetMs, models: null }]
     );
   }
   return limits
@@ -217,19 +243,58 @@ export function readFreeResets(
   return base;
 }
 
-const KIND_ORDER: RescueKind[] = ['notice', 'locked', 'partly_locked', 'empty', 'login', 'low'];
+const KIND_ORDER: RescueKind[] = [
+  'notice',
+  'locked',
+  'empty',
+  'blocked',
+  'login',
+  'partly_locked',
+  'partly_empty',
+  'low',
+];
+
+const isUsedUp = (limit: TightLimit) => limit.remaining <= 0;
+
+/** The lock would come back at once, because the limit behind it is used up. */
+const isCovered = (lock: AccountLock, limits: readonly TightLimit[]) =>
+  limits.some(
+    (limit) =>
+      isUsedUp(limit) &&
+      (limit.models === null || (lock.model !== null && limit.models.test(lock.model)))
+  );
 
 const kindOf = (
-  input: RescueInput,
-  locks: AccountLock[],
-  limits: TightLimit[]
+  tank: TankModel,
+  limits: readonly TightLimit[]
 ): Exclude<RescueKind, 'notice'> | null => {
-  if (input.loginLost) return 'login';
-  if (locks.some((lock) => lock.model === null)) return 'locked';
-  if (locks.some((lock) => lock.clearable)) return 'partly_locked';
-  if (limits.some((limit) => limit.remaining <= 0)) return 'empty';
+  if (tank.stopped) return STOP_KINDS[tank.stopped] as Exclude<RescueKind, 'notice'>;
+  if (tank.partlyLocked) return 'partly_locked';
+  if (limits.some(isUsedUp)) return 'partly_empty';
   return limits.length > 0 ? 'low' : null;
 };
+
+function adviceFor(
+  locks: readonly AccountLock[],
+  limits: readonly TightLimit[],
+  { loaded, canUnlock, canSpend }: { loaded: boolean; canUnlock: boolean; canSpend: boolean }
+): Pick<RescueRow, 'primary' | 'hint'> {
+  const accountUsedUp = limits.some((limit) => limit.models === null && isUsedUp(limit));
+  const spend = canSpend ? 'spend' : null;
+  if (!canUnlock) return { primary: accountUsedUp ? spend : null, hint: null };
+  // Limits unknown: unlocking is free, so it is the thing to try.
+  if (!loaded) return { primary: 'unlock', hint: null };
+
+  const clearable = locks.filter((lock) => lock.clearable);
+  const covered = clearable.filter((lock) => isCovered(lock, limits)).length;
+  if (covered === 0) return { primary: 'unlock', hint: 'unlock_is_enough' };
+  if (covered < clearable.length) return { primary: 'unlock', hint: 'unlock_helps_some' };
+  // Unlocking is still possible here but pointless, so it gets no emphasis.
+  return {
+    primary: spend,
+    hint: accountUsedUp ? 'unlock_wont_hold' : 'unlock_wont_hold_models',
+  };
+}
 
 export function buildRescueModel(
   inputs: readonly RescueInput[],
@@ -247,12 +312,20 @@ export function buildRescueModel(
     if (input.tank.status === 'idle' || input.tank.status === 'loading') pending += 1;
 
     const locks = readLocks(input.file, nowMs);
-    const limits = readTightLimits(input.provider, input.quota, input.tank);
+    const limits = readTightLimits(input.provider, input.quota, input.tank, nowMs);
     const resets = readFreeResets(input, nowMs);
-    const account: RescueAccount = { key: input.key, tank: input.tank, locks, limits, resets };
+    const { note } = input;
+    const account: RescueAccount = {
+      key: input.key,
+      tank: input.tank,
+      locks,
+      limits,
+      resets,
+      note,
+    };
     const entry = entries[input.key];
-    const found = kindOf(input, locks, limits);
-    const kind = found ?? (entry?.outcome ? 'notice' : null);
+    const busy = Boolean(entry?.phase);
+    const kind = kindOf(input.tank, limits) ?? (note || entry?.outcome || busy ? 'notice' : null);
 
     if (!kind) {
       if (resets.count > 0) spare.push(account);
@@ -260,29 +333,21 @@ export function buildRescueModel(
       continue;
     }
 
-    const loaded = input.tank.status === 'success';
-    const exhausted = limits.some((limit) => limit.remaining <= 0);
-    const canUnlock = kind !== 'login' && locks.some((lock) => lock.clearable);
-    const canSpend = kind !== 'login' && resets.spendable;
-    const unlockIsEnough = canUnlock && loaded && !exhausted;
+    const beyondReset = kind === 'login' || kind === 'blocked';
+    const canUnlock = !beyondReset && locks.some((lock) => lock.clearable);
+    const canSpend = !beyondReset && resets.spendable && !input.spendBlocked;
     rows.push({
       ...account,
       kind,
       canUnlock,
       canSpend,
-      // Unlocking an exhausted account is possible but pointless, so it gets no emphasis.
-      primary: unlockIsEnough
-        ? 'unlock'
-        : canSpend
-          ? 'spend'
-          : canUnlock && !exhausted
-            ? 'unlock'
-            : null,
-      hint: unlockIsEnough
-        ? 'unlock_is_enough'
-        : canUnlock && exhausted
-          ? 'unlock_wont_hold'
-          : null,
+      ...(note?.kind === 'unlock_owed'
+        ? { primary: canUnlock ? 'unlock' : null, hint: 'only_unlock_left' }
+        : adviceFor(locks, limits, {
+            loaded: input.tank.status === 'success',
+            canUnlock,
+            canSpend,
+          })),
     });
   }
 
@@ -298,31 +363,7 @@ export function buildRescueModel(
       (a.resets.expiresAtMs ?? Infinity) - (b.resets.expiresAtMs ?? Infinity) ||
       a.key.localeCompare(b.key)
   );
-  return { rows, spare, otherLocks, locksUnknown, pending };
-}
-
-export interface LockGroup {
-  /** null = the whole account. */
-  models: string[] | null;
-  untilMs: number;
-  reason: string;
-}
-
-/** Locks that end in the same minute for the same cause read as one line. */
-export function groupLocks(locks: readonly AccountLock[]): LockGroup[] {
-  const groups = new Map<string, LockGroup>();
-  for (const lock of locks) {
-    if (lock.model === null) {
-      groups.set('account', { models: null, untilMs: lock.untilMs, reason: lock.reason });
-      continue;
-    }
-    // A model lock that ends no later than the account's own adds nothing.
-    const whole = groups.get('account');
-    if (whole && lock.untilMs <= whole.untilMs) continue;
-    const id = `${Math.round(lock.untilMs / 60_000)}:${lock.reason}`;
-    const group = groups.get(id);
-    if (group?.models) group.models.push(lock.model);
-    else groups.set(id, { models: [lock.model], untilMs: lock.untilMs, reason: lock.reason });
-  }
-  return [...groups.values()];
+  const stopped = rows.filter((row) => isStoppedKind(row.kind)).length;
+  const attention = rows.filter((row) => row.kind !== 'notice').length - stopped;
+  return { rows, stopped, attention, spare, otherLocks, locksUnknown, pending };
 }

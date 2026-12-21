@@ -75,6 +75,15 @@
     @include tone-fill;
   }
 
+  /* The farm's stripes for an account that cannot be read. */
+  &[data-failed] {
+    background: repeating-linear-gradient(
+      45deg,
+      color-mix(in srgb, var(--tank-low) 55%, transparent) 0 3px,
+      transparent 3px 8px
+    );
+  }
+
   svg {
     position: relative;
     padding: 3px;
@@ -146,12 +155,15 @@
 }
 
 .state {
-  color: var(--tank-low);
+  color: var(--tank-low-text);
   font-size: 13px;
   font-weight: 600;
 
-  &[data-kind='low'] {
-    color: color-mix(in srgb, var(--tank-mid) 80%, var(--tank-ink));
+  /* Amber: the account still works. */
+  &[data-kind='low'],
+  &[data-kind='partly_locked'],
+  &[data-kind='partly_empty'] {
+    color: var(--tank-mid-text);
   }
 }
 
@@ -338,6 +350,25 @@
     grid-template-columns: 34px minmax(0, 1fr);
     gap: 12px;
     align-items: start;
+  }
+
+  .account,
+  .other summary {
+    min-height: 44px;
+  }
+
+  .other summary {
+    display: flex;
+    align-items: center;
+
+    &::before {
+      margin-right: 8px;
+      content: '▸';
+    }
+  }
+
+  .other[open] summary::before {
+    content: '▾';
   }
 
   .side {

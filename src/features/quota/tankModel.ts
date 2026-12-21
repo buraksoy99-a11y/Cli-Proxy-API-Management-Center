@@ -15,6 +15,7 @@
 
 import { HOUR_MS } from '@/utils/time/durations';
 import { buildTimelineLane, type TimelineLane } from './quotaTimelineModel';
+import { wholeLockKind, type AccountLock } from './locks';
 import type { QuotaProviderType } from './providers/types';
 
 /** Longest window that still counts as the "short" limit a tank shows. */
@@ -24,6 +25,20 @@ export const FORECAST_SPAN_MS = 24 * HOUR_MS;
 
 export type TankStatus = 'idle' | 'loading' | 'success' | 'error';
 export type TankTone = 'ok' | 'mid' | 'low' | 'rest' | 'none';
+
+/**
+ * Why an account does no work at all right now, or null when it does. The one
+ * answer behind the headline, the reset section and the tanks, so they agree.
+ */
+export type TankStop =
+  /** The login is gone. */
+  | 'login'
+  /** Shut for a reason no reset fixes. */
+  | 'blocked'
+  /** Locked after a limit; unlocking or a reset helps. */
+  | 'lock'
+  /** An account-wide limit is used up. */
+  | 'limit';
 
 export interface TankModel {
   /** Stable identity across renders: `${provider}:${cacheKey}`. */
@@ -44,10 +59,17 @@ export interface TankModel {
   weeklyResetMs: number | null;
   /** Spendable free resets (Claude grants, Codex reset credits). */
   freeResets: number;
-  /** Loaded and the level window is empty. */
+  /** What can really be used: the level, or nothing once the week is used up. */
+  usable: number | null;
+  /** When `usable` comes back. */
+  usableResetMs: number | null;
+  /** Loaded and nothing usable is left. */
   resting: boolean;
-  /** The proxy sends this account nothing until then, whatever its level says. */
+  stopped: TankStop | null;
+  /** The whole account is locked until then, whatever its level says. */
   lockedUntilMs: number | null;
+  /** Still works, but some models are locked after a limit. */
+  partlyLocked: boolean;
 }
 
 export interface TankInput {
@@ -56,7 +78,10 @@ export interface TankInput {
   email?: string;
   provider: QuotaProviderType;
   quota: unknown;
-  lockedUntilMs?: number | null;
+  locks?: readonly AccountLock[];
+  loginLost?: boolean;
+  /** Limits whose refill time has passed by then count as refilled. */
+  nowMs?: number;
 }
 
 const clampPercent = (value: number) => Math.min(100, Math.max(0, value));
@@ -94,6 +119,9 @@ interface WindowReading {
   remaining: number;
   resetMs: number | null;
 }
+
+/** Both tank drawings, the big one and the small one, show the lock by this rule. */
+export const hasLockBadge = (tank: TankModel) => tank.lockedUntilMs !== null || tank.partlyLocked;
 
 /** Account-wide window ids for the providers whose windows are named. */
 const NAMED_WINDOWS: Partial<Record<QuotaProviderType, { short: string; weekly: string }>> = {
@@ -152,9 +180,17 @@ const laneFor = (input: TankInput, maxPeriodHours: number): TimelineLane =>
     maxPeriodHours,
   });
 
+/** A window whose refill time has passed started over since it was read. */
+const refilled = (remaining: number | null, resetMs: number | null, nowMs: number) =>
+  remaining !== null && resetMs !== null && resetMs <= nowMs
+    ? { remaining: 100, resetMs: null }
+    : { remaining, resetMs };
+
 export function buildTankModel(input: TankInput): TankModel {
   const status = ((input.quota as { status?: TankStatus } | undefined)?.status ??
     'idle') as TankStatus;
+  const locks = input.locks ?? [];
+  const lockKind = input.loginLost ? 'login' : wholeLockKind(locks);
   const base: TankModel = {
     key: input.key,
     name: input.name,
@@ -167,23 +203,53 @@ export function buildTankModel(input: TankInput): TankModel {
     weekly: null,
     weeklyResetMs: null,
     freeResets: 0,
+    usable: null,
+    usableResetMs: null,
     resting: false,
-    lockedUntilMs: input.lockedUntilMs ?? null,
+    stopped: lockKind,
+    lockedUntilMs: locks.find((lock) => lock.model === null)?.untilMs ?? null,
+    partlyLocked: lockKind === null && locks.some((lock) => lock.clearable),
   };
   if (status !== 'success') return base;
 
-  const freeResets = freeResetsOf(input.provider, input.quota);
-  const named = readNamedWindows(input.provider, input.quota);
-  if (named?.short) {
+  const nowMs = input.nowMs ?? 0;
+  const loaded = (
+    levels: Pick<TankModel, 'level' | 'levelResetMs' | 'levelIsLong' | 'weekly' | 'weeklyResetMs'>
+  ): TankModel => {
+    const level = refilled(levels.level, levels.levelResetMs, nowMs);
+    const weekly = refilled(levels.weekly, levels.weeklyResetMs, nowMs);
+    const levelEmpty = level.remaining !== null && level.remaining <= 0;
+    const weekEmpty = weekly.remaining !== null && weekly.remaining <= 0;
+    const resting = levelEmpty || weekEmpty;
     return {
       ...base,
+      level: level.remaining,
+      levelResetMs: level.resetMs,
+      levelIsLong: levels.levelIsLong,
+      weekly: weekly.remaining,
+      weeklyResetMs: weekly.resetMs,
+      freeResets: freeResetsOf(input.provider, input.quota),
+      usable: resting ? 0 : level.remaining,
+      // With both used up, the later refill is the one that brings the account back.
+      usableResetMs: weekEmpty
+        ? levelEmpty && level.resetMs !== null && weekly.resetMs !== null
+          ? Math.max(level.resetMs, weekly.resetMs)
+          : weekly.resetMs
+        : level.resetMs,
+      resting,
+      stopped: lockKind ?? (resting ? 'limit' : null),
+    };
+  };
+
+  const named = readNamedWindows(input.provider, input.quota);
+  if (named?.short) {
+    return loaded({
       level: named.short.remaining,
       levelResetMs: named.short.resetMs,
+      levelIsLong: false,
       weekly: named.weekly?.remaining ?? null,
       weeklyResetMs: named.weekly?.resetMs ?? null,
-      freeResets,
-      resting: named.short.remaining <= 0,
-    };
+    });
   }
 
   const session = laneFor(input, TANK_SESSION_MAX_HOURS);
@@ -193,23 +259,20 @@ export function buildTankModel(input: TankInput): TankModel {
   // would draw the same number twice and is left out.
   const weekIsDistinct = !levelIsLong && (week.periodHours ?? 0) > TANK_SESSION_MAX_HOURS;
 
-  return {
-    ...base,
+  return loaded({
     level: session.remaining,
     levelResetMs: session.anchorMs,
     levelIsLong,
     weekly: weekIsDistinct ? week.remaining : null,
     weeklyResetMs: weekIsDistinct ? week.anchorMs : null,
-    freeResets,
-    resting: session.remaining !== null && session.remaining <= 0,
-  };
+  });
 }
 
 /* ------------------------------------------------------------------ summary */
 
 export interface TankPool {
   provider: QuotaProviderType;
-  /** Mean remaining level across loaded tanks of this provider. */
+  /** Mean usable level across loaded tanks of this provider. */
   percent: number;
   count: number;
 }
@@ -217,14 +280,14 @@ export interface TankPool {
 export interface FarmSummary {
   total: number;
   working: number;
-  resting: number;
-  /** Short limit has room, but the proxy lock or a used-up week stops it. */
-  blocked: number;
+  /** Accounts doing no work, for whatever reason (see TankStop). */
+  stopped: number;
+  /** Could not be read, and nothing else says it is stopped. */
   failed: number;
   /** Not loaded yet, or loading. */
   pending: number;
   /** Tank that refills first, among those with anything to recover. */
-  next: { key: string; shortName: string; atMs: number } | null;
+  next: { key: string; provider: QuotaProviderType; shortName: string; atMs: number } | null;
   freeResets: number;
   pools: TankPool[];
 }
@@ -235,30 +298,32 @@ export function buildFarmSummary(
   nowMs: number
 ): FarmSummary {
   let working = 0;
-  let resting = 0;
-  let blocked = 0;
+  let stopped = 0;
   let failed = 0;
   let pending = 0;
   let freeResets = 0;
   let next: FarmSummary['next'] = null;
 
   for (const tank of tanks) {
-    if (tank.status === 'error') failed += 1;
+    if (tank.stopped !== null) stopped += 1;
+    else if (tank.status === 'error') failed += 1;
     else if (tank.status !== 'success') pending += 1;
-    else if (tank.resting) resting += 1;
-    else if (tank.weekly !== null && tank.weekly <= 0) blocked += 1;
-    else if (tank.lockedUntilMs !== null && tank.lockedUntilMs > nowMs) blocked += 1;
     else working += 1;
     freeResets += tank.freeResets;
 
     const recovers =
       tank.status === 'success' &&
-      tank.level !== null &&
-      tank.level < 100 &&
-      tank.levelResetMs !== null &&
-      tank.levelResetMs > nowMs;
-    if (recovers && (next === null || (tank.levelResetMs as number) < next.atMs)) {
-      next = { key: tank.key, shortName: tank.shortName, atMs: tank.levelResetMs as number };
+      tank.usable !== null &&
+      tank.usable < 100 &&
+      tank.usableResetMs !== null &&
+      tank.usableResetMs > nowMs;
+    if (recovers && (next === null || (tank.usableResetMs as number) < next.atMs)) {
+      next = {
+        key: tank.key,
+        provider: tank.provider,
+        shortName: tank.shortName,
+        atMs: tank.usableResetMs as number,
+      };
     }
   }
 
@@ -266,7 +331,7 @@ export function buildFarmSummary(
     .map((provider): TankPool | null => {
       const levels = tanks
         .filter((tank) => tank.provider === provider && tank.status === 'success')
-        .map((tank) => tank.level)
+        .map((tank) => tank.usable)
         .filter((level): level is number => level !== null);
       if (levels.length === 0) return null;
       const percent = Math.round(levels.reduce((sum, level) => sum + level, 0) / levels.length);
@@ -277,8 +342,7 @@ export function buildFarmSummary(
   return {
     total: tanks.length,
     working,
-    resting,
-    blocked,
+    stopped,
     failed,
     pending,
     next,
@@ -395,7 +459,13 @@ export function packForecastLane(
 /* ----------------------------------------------------------------- duration */
 
 export interface DurationParts {
-  key: 'duration_days' | 'duration_hours' | 'duration_minutes' | 'duration_now';
+  key:
+    | 'duration_days'
+    | 'duration_days_only'
+    | 'duration_hours'
+    | 'duration_hours_only'
+    | 'duration_minutes'
+    | 'duration_now';
   values: { d?: number; h?: number; m?: number };
 }
 
@@ -406,7 +476,15 @@ export function durationParts(ms: number): DurationParts {
   const d = Math.floor(totalMinutes / (24 * 60));
   const h = Math.floor((totalMinutes % (24 * 60)) / 60);
   const m = totalMinutes % 60;
-  if (d > 0) return { key: 'duration_days', values: { d, h } };
-  if (h > 0) return { key: 'duration_hours', values: { h, m } };
+  if (d > 0) {
+    return h > 0
+      ? { key: 'duration_days', values: { d, h } }
+      : { key: 'duration_days_only', values: { d } };
+  }
+  if (h > 0) {
+    return m > 0
+      ? { key: 'duration_hours', values: { h, m } }
+      : { key: 'duration_hours_only', values: { h } };
+  }
   return { key: 'duration_minutes', values: { m } };
 }

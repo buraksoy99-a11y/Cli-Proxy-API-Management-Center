@@ -34,6 +34,8 @@ interface QuotaStoreState {
   setMetaQuota: (updater: QuotaUpdater<Record<string, MetaQuotaState>>) => void;
   setXaiQuota: (updater: QuotaUpdater<Record<string, XaiQuotaState>>) => void;
   clearQuotaCache: (names?: string[]) => void;
+  /** Makes reads already under way for this file land nowhere; what is shown stays. */
+  dropQuotaReads: (name: string) => void;
 }
 
 const resolveUpdater = <T>(updater: QuotaUpdater<T>, prev: T): T => {
@@ -120,6 +122,13 @@ export const useQuotaStore = create<QuotaStoreState>((set) => ({
         xaiQuota: {},
       };
     }),
+  dropQuotaReads: (name) =>
+    set((state) => ({
+      fileGenerations: {
+        ...state.fileGenerations,
+        [name]: (state.fileGenerations[name] ?? 0) + 1,
+      },
+    })),
 }));
 
 export const captureQuotaCacheGeneration = (name?: string) => {

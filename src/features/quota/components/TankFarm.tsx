@@ -23,7 +23,7 @@ import {
   getTypeLabel,
   isThemeSurfaceIconProvider,
 } from '@/features/authFiles/constants';
-import { levelTone, type TankModel } from '../tankModel';
+import { hasLockBadge, levelTone, type TankModel } from '../tankModel';
 import { formatTankDuration, formatTankPercent } from '../tankFormat';
 import styles from './TankFarm.module.scss';
 
@@ -61,8 +61,8 @@ function TankArt({
   t: TFunction;
 }) {
   const loaded = tank.status === 'success';
-  const level = loaded && tank.level !== null ? clamp(tank.level) : 0;
-  const tone = loaded ? levelTone(tank.level) : 'none';
+  const level = loaded && tank.usable !== null ? clamp(tank.usable) : 0;
+  const tone = loaded ? levelTone(tank.usable) : 'none';
   const drop = (1 - level / 100) * BODY_H;
   const weekly = loaded && tank.weekly !== null ? clamp(tank.weekly) : null;
   const tubeY = weekly === null ? 0 : TUBE_TOP + (1 - weekly / 100) * TUBE_H;
@@ -162,10 +162,10 @@ function TankArt({
             rx="16"
             ry="3.2"
           />
-          {tank.levelResetMs !== null && (
+          {tank.usableResetMs !== null && (
             <>
               <text className={styles.restTime} x="54" y={midY} textAnchor="middle">
-                {formatTankDuration(t, tank.levelResetMs - nowMs)}
+                {formatTankDuration(t, tank.usableResetMs - nowMs)}
               </text>
               <text className={styles.restCaption} x="54" y={midY + 18} textAnchor="middle">
                 {t('quota_tank.tank_until_refill')}
@@ -215,6 +215,8 @@ function TankArt({
 }
 
 function tankMeta(tank: TankModel, nowMs: number, t: TFunction): { text: string; tone?: string } {
+  if (tank.stopped === 'login') return { text: t('quota_tank.tank_login'), tone: 'bad' };
+  if (tank.stopped === 'blocked') return { text: t('quota_tank.tank_blocked'), tone: 'bad' };
   if (tank.status === 'error') return { text: t('quota_tank.tank_failed'), tone: 'bad' };
   if (tank.status === 'idle') return { text: t('quota_tank.tank_idle') };
   if (tank.status === 'loading') return { text: t('quota_tank.tank_loading') };
@@ -226,7 +228,15 @@ function tankMeta(tank: TankModel, nowMs: number, t: TFunction): { text: string;
       tone: 'bad',
     };
   }
-  if (tank.resting) return { text: t('quota_tank.tank_resting'), tone: 'bad' };
+  if (tank.resting) {
+    // The tank itself reads empty, so say which limit emptied it.
+    const weekOut = tank.weekly !== null && tank.weekly <= 0;
+    return {
+      text: t(weekOut ? 'quota_tank.tank_week_out' : 'quota_tank.tank_resting'),
+      tone: 'bad',
+    };
+  }
+  if (tank.partlyLocked) return { text: t('quota_tank.tank_partly_locked'), tone: 'warn' };
   if (tank.level !== null && tank.level < 20 && tank.levelResetMs !== null) {
     return {
       text: t('quota_tank.tank_refills_in', {
@@ -301,7 +311,7 @@ function TankTile({
   const meta = tankMeta(tank, nowMs, t);
   const svgId = `tank-${tank.key.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   const figure =
-    tank.status === 'success' && tank.level !== null ? formatTankPercent(t, tank.level) : '—';
+    tank.status === 'success' && tank.usable !== null ? formatTankPercent(t, tank.usable) : '—';
 
   return (
     <button
@@ -323,7 +333,7 @@ function TankTile({
             {tank.freeResets}
           </span>
         )}
-        {tank.lockedUntilMs !== null && tank.lockedUntilMs > nowMs && (
+        {hasLockBadge(tank) && (
           <span className={styles.lock} aria-hidden="true">
             <IconLock size={13} />
           </span>

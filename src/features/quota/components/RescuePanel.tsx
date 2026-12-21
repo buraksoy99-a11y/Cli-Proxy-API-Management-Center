@@ -14,17 +14,10 @@ import {
   getTypeLabel,
   isThemeSurfaceIconProvider,
 } from '@/features/authFiles/constants';
-import {
-  groupLocks,
-  type FreeResets,
-  type LockGroup,
-  type RescueAccount,
-  type RescueModel,
-  type RescueRow,
-  type TightLimit,
-} from '../rescueModel';
-import { isSpendBlocked, type ResetEntry } from '../resetFlow';
-import { levelTone } from '../tankModel';
+import { groupLocks, type LockGroup } from '../locks';
+import type { FreeResets, RescueAccount, RescueModel, RescueRow, TightLimit } from '../rescueModel';
+import type { ResetEntry } from '../resetFlow';
+import { hasLockBadge, levelTone, type TankModel } from '../tankModel';
 import {
   formatTankDay,
   formatTankDuration,
@@ -46,6 +39,7 @@ export interface RescuePanelProps {
   disabled: boolean;
   onSpend: (account: RescueAccount) => void;
   onUnlock: (account: RescueAccount) => void;
+  onRecheck: (account: RescueAccount) => void;
   onDismiss: (key: string) => void;
   onJump: (key: string) => void;
 }
@@ -178,56 +172,82 @@ function Account({
             : undefined
         }
       >
-        {icon ? <img src={icon} alt={type} /> : type.slice(0, 1)}
+        {icon ? <img src={icon} alt="" /> : type.slice(0, 1)}
       </span>
-      <span className={styles.name}>{tank.shortName}</span>
+      <span className={styles.name}>
+        {type} {tank.shortName}
+      </span>
     </button>
   );
 }
 
-/** The tank from the farm, small: level, and a lock when the proxy holds it shut. */
-function MiniTank({ row }: { row: RescueRow }) {
-  const level = row.tank.level;
+/** The account's tank from the farm, small: same level, same stripes, same lock. */
+function MiniTank({ tank }: { tank: TankModel }) {
+  const level = tank.usable;
   return (
-    <span className={styles.gauge} aria-hidden="true">
+    <span
+      className={styles.gauge}
+      data-failed={tank.status === 'error' || undefined}
+      aria-hidden="true"
+    >
       <i
         data-tone={levelTone(level)}
         style={{ height: `${level === null ? 0 : Math.max(level > 0 ? 6 : 0, level)}%` }}
       />
-      {(row.kind === 'locked' || row.kind === 'partly_locked') && <IconLock size={16} />}
+      {hasLockBadge(tank) && <IconLock size={16} />}
     </span>
   );
 }
 
 export function RescuePanel(props: RescuePanelProps) {
   const { model, entries, nowMs, resolvedTheme, loading, disabled } = props;
-  const { onSpend, onUnlock, onDismiss, onJump } = props;
+  const { onSpend, onUnlock, onRecheck, onDismiss, onJump } = props;
   const { t, i18n } = useTranslation();
   const checking = loading || model.pending > 0;
-  const stuck = model.rows.filter((row) => row.kind !== 'low' && row.kind !== 'notice').length;
+  const { stopped, attention } = model;
 
   const title =
-    stuck > 0
-      ? t('quota_reset.title_stuck', { count: stuck })
-      : checking
-        ? t('quota_reset.title_checking')
-        : model.rows.some((row) => row.kind === 'low')
-          ? t('quota_reset.title_low')
-          : t('quota_reset.title_clear');
+    stopped > 0 && attention > 0
+      ? t('quota_reset.title_stopped_attention', { count: stopped, attention })
+      : stopped > 0
+        ? t('quota_reset.title_stopped', { count: stopped })
+        : checking
+          ? t('quota_reset.title_checking')
+          : attention > 0
+            ? t('quota_reset.title_attention', { count: attention })
+            : t('quota_reset.title_clear');
+
+  const notice = (account: RescueAccount) => (
+    <ResetNotice
+      entry={entries[account.key]}
+      note={account.note}
+      disabled={disabled}
+      onUnlock={() => onUnlock(account)}
+      onRecheck={() => onRecheck(account)}
+      onDismiss={() => onDismiss(account.key)}
+    />
+  );
 
   const renderRow = (row: RescueRow) => {
     const entry = entries[row.key];
     const busy = Boolean(entry?.phase);
-    const resets = resetsText(t, i18n.language, row.resets, nowMs);
-    const showSpend = row.canSpend && !isSpendBlocked(entry) && !busy;
+    const waiting = row.note?.kind === 'waiting';
+    // The count on screen is the one in doubt, so it is not repeated as a fact.
+    const resets = waiting ? null : resetsText(t, i18n.language, row.resets, nowMs);
+    const showSpend = row.canSpend && !busy;
     // The notice carries its own retry while an unlock is outstanding.
-    const showUnlock = row.canUnlock && entry?.outcome?.kind !== 'lock_failed' && !busy;
+    const noticeUnlocks =
+      entry?.outcome?.kind === 'lock_failed' ||
+      (row.note?.kind === 'unlock_owed' && !row.note.seen);
+    const showUnlock = row.canUnlock && !noticeUnlocks && !busy;
+    // Right after a failed try, the button stays but stops asking to be pressed.
+    const urgeSpend = row.primary === 'spend' && !entry?.outcome;
     const spend = showSpend && (
       <button
         key="spend"
         type="button"
         className={styles.spend}
-        data-quiet={row.primary !== 'spend' || undefined}
+        data-quiet={!urgeSpend || undefined}
         onClick={() => onSpend(row)}
         disabled={disabled}
       >
@@ -249,7 +269,7 @@ export function RescuePanel(props: RescuePanelProps) {
 
     return (
       <li key={row.key} className={styles.row} data-kind={row.kind}>
-        <MiniTank row={row} />
+        <MiniTank tank={row.tank} />
         <div className={styles.main}>
           <div className={styles.head}>
             <Account account={row} theme={resolvedTheme} onJump={onJump} />
@@ -274,15 +294,11 @@ export function RescuePanel(props: RescuePanelProps) {
             </ul>
           )}
           {row.kind === 'login' && <p className={styles.hint}>{t('quota_reset.hint_login')}</p>}
-          {row.hint && !busy && !entry?.outcome && (
+          {row.kind === 'blocked' && <p className={styles.hint}>{t('quota_reset.hint_blocked')}</p>}
+          {row.hint && !busy && !waiting && !noticeUnlocks && !entry?.outcome && (
             <p className={styles.hint}>{t(`quota_reset.hint_${row.hint}`)}</p>
           )}
-          <ResetNotice
-            entry={entry}
-            disabled={disabled}
-            onRetryUnlock={() => onUnlock(row)}
-            onDismiss={() => onDismiss(row.key)}
-          />
+          {notice(row)}
         </div>
         <div className={styles.side}>
           {resets && row.kind !== 'login' && <p className={styles.resets}>{resets}</p>}
@@ -305,7 +321,7 @@ export function RescuePanel(props: RescuePanelProps) {
     <section className={styles.panel} aria-labelledby="quota-reset-title">
       <header className={styles.header}>
         <h2 id="quota-reset-title">{title}</h2>
-        {checking && stuck > 0 && (
+        {checking && stopped > 0 && (
           <span className={styles.checking}>{t('quota_reset.still_checking')}</span>
         )}
       </header>
@@ -320,37 +336,25 @@ export function RescuePanel(props: RescuePanelProps) {
         <div className={styles.spare}>
           <h3>{t('quota_reset.spare_title')}</h3>
           <ul>
-            {model.spare.map((account) => {
-              const entry = entries[account.key];
-              return (
-                <li key={account.key}>
-                  <Account account={account} theme={resolvedTheme} onJump={onJump} />
-                  <span className={styles.resets}>
-                    {resetsText(t, i18n.language, account.resets, nowMs)}
-                  </span>
-                  {entry?.phase ? (
-                    <ResetNotice
-                      entry={entry}
-                      disabled={disabled}
-                      onRetryUnlock={() => onUnlock(account)}
-                      onDismiss={() => onDismiss(account.key)}
-                    />
-                  ) : (
-                    account.resets.spendable && (
-                      <button
-                        type="button"
-                        className={styles.spend}
-                        data-quiet
-                        onClick={() => onSpend(account)}
-                        disabled={disabled}
-                      >
-                        {t('quota_reset.spend_button')}
-                      </button>
-                    )
-                  )}
-                </li>
-              );
-            })}
+            {model.spare.map((account) => (
+              <li key={account.key}>
+                <Account account={account} theme={resolvedTheme} onJump={onJump} />
+                <span className={styles.resets}>
+                  {resetsText(t, i18n.language, account.resets, nowMs)}
+                </span>
+                {account.resets.spendable && (
+                  <button
+                    type="button"
+                    className={styles.spend}
+                    data-quiet
+                    onClick={() => onSpend(account)}
+                    disabled={disabled}
+                  >
+                    {t('quota_reset.spend_button')}
+                  </button>
+                )}
+              </li>
+            ))}
           </ul>
         </div>
       )}

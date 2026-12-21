@@ -102,6 +102,21 @@ describe('tank model', () => {
     expect(model.weekly).toBeNull();
   });
 
+  test('a used-up week leaves nothing usable, whatever the short window says', () => {
+    const model = tank('x1', 'codex', codexQuota(35, 100));
+    expect(model).toMatchObject({
+      level: 65,
+      usable: 0,
+      usableResetMs: NOW + 30 * H,
+      resting: true,
+      stopped: 'limit',
+    });
+    // Its short window refills first, but that does not bring the account back.
+    const summary = buildFarmSummary([model], ['codex'], NOW);
+    expect(summary.next?.atMs).toBe(NOW + 30 * H);
+    expect(summary.pools[0].percent).toBe(0);
+  });
+
   test('leaves levels unknown until the quota has loaded', () => {
     for (const quota of [undefined, { status: 'loading' }, { status: 'error', error: 'x' }]) {
       const model = tank('c1', 'claude', quota);
@@ -144,13 +159,18 @@ describe('farm summary', () => {
 
   test('counts working, resting, failed and pending tanks', () => {
     const summary = buildFarmSummary(tanks, ['claude', 'codex', 'kimi'], NOW);
-    expect(summary).toMatchObject({ total: 5, working: 2, resting: 1, failed: 1, pending: 1 });
+    expect(summary).toMatchObject({ total: 5, working: 2, stopped: 1, failed: 1, pending: 1 });
     expect(summary.freeResets).toBe(1);
   });
 
   test('picks the tank that refills first among those with something to recover', () => {
     const summary = buildFarmSummary(tanks, ['claude', 'codex', 'kimi'], NOW);
-    expect(summary.next).toEqual({ key: 'x1', shortName: 'x1', atMs: NOW + 1 * H });
+    expect(summary.next).toEqual({
+      key: 'x1',
+      provider: 'codex',
+      shortName: 'x1',
+      atMs: NOW + 1 * H,
+    });
   });
 
   test('averages loaded levels per provider and skips providers with nothing loaded', () => {
@@ -216,6 +236,11 @@ describe('duration parts', () => {
     expect(durationParts(78 * 60_000 + 59_000)).toEqual({
       key: 'duration_hours',
       values: { h: 1, m: 18 },
+    });
+    expect(durationParts(3 * H)).toEqual({ key: 'duration_hours_only', values: { h: 3 } });
+    expect(durationParts(48 * H + 60_000)).toEqual({
+      key: 'duration_days_only',
+      values: { d: 2 },
     });
     expect(durationParts(52 * H + 30 * 60_000)).toEqual({
       key: 'duration_days',

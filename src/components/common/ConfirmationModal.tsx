@@ -23,6 +23,7 @@ export function ConfirmationModal() {
     confirmText,
     cancelText,
     variant = 'primary',
+    confirmClassName,
   } = options;
 
   const handleConfirm = async () => {
@@ -60,7 +61,12 @@ export function ConfirmationModal() {
         <Button variant="ghost" onClick={handleCancel} disabled={isLoading}>
           {cancelText || t('common.cancel')}
         </Button>
-        <Button variant={variant} onClick={handleConfirm} loading={isLoading}>
+        <Button
+          variant={variant}
+          className={confirmClassName}
+          onClick={handleConfirm}
+          loading={isLoading}
+        >
           {confirmText || t('common.confirm')}
         </Button>
       </div>

@@ -16,6 +16,7 @@ import type {
   MetaQuotaState,
   XaiQuotaState,
 } from '@/types';
+import type { SpendRequest } from '../spendRequest';
 
 export type QuotaUpdater<T> = T | ((prev: T) => T);
 
@@ -50,8 +51,10 @@ export interface QuotaProviderData<TState, TData> {
    * Spends exactly one reset and nothing else (no lock clearing, no re-read).
    * Throws ResetOutcomeUnknownError when the answer never came. See resetFlow.ts.
    */
-  spendReset?: (file: AuthFileItem, t: TFunction) => Promise<void>;
+  spendReset?: (file: AuthFileItem, t: TFunction, request: SpendRequest) => Promise<void>;
   canResetQuota?: (quota: TState) => boolean;
+  /** Free resets left according to a loaded quota; null when the provider did not say. */
+  countResets?: (quota: TState) => number | null;
   storeSelector: (state: QuotaStore) => Record<string, TState>;
   storeSetter: keyof QuotaStore;
   buildLoadingState: () => TState;

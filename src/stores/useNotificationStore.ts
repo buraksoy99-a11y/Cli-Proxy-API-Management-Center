@@ -15,6 +15,8 @@ interface ConfirmationOptions {
   confirmText?: string;
   cancelText?: string;
   variant?: 'danger' | 'primary' | 'secondary';
+  /** Lets a feature give its confirm button its own look; other dialogs are unaffected. */
+  confirmClassName?: string;
   onConfirm: () => void | Promise<void>;
   onCancel?: () => void;
 }

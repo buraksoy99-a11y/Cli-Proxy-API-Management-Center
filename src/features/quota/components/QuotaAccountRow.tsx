@@ -43,7 +43,10 @@ export interface QuotaAccountRowProps {
   resolvedTheme: ResolvedTheme;
   selected: boolean;
   canRefresh: boolean;
-  resetting: boolean;
+  /** A reset, unlock or re-check is running on the account. */
+  busy: boolean;
+  /** A reset would be refused or cannot help; see spendGuard and rescueModel. */
+  spendOff: boolean;
   freeResets: number;
   onRefresh: () => void;
   onReset: () => void;
@@ -51,7 +54,7 @@ export interface QuotaAccountRowProps {
 
 export const QuotaAccountRow = forwardRef<HTMLElement, QuotaAccountRowProps>(
   function QuotaAccountRow(props, ref) {
-    const { entry, quota, resolvedTheme, selected, canRefresh, resetting, freeResets } = props;
+    const { entry, quota, resolvedTheme, selected, canRefresh, busy, spendOff, freeResets } = props;
     const { t } = useTranslation();
     const adapter = QUOTA_ADAPTERS[entry.type];
     const status = quota?.status ?? 'idle';
@@ -124,7 +127,7 @@ export const QuotaAccountRow = forwardRef<HTMLElement, QuotaAccountRowProps>(
               type="button"
               className={styles.reset}
               onClick={props.onReset}
-              disabled={!canRefresh || loading || resetting}
+              disabled={!canRefresh || loading || busy || spendOff}
               title={t('quota_reset.spend_button')}
             >
               <span className={styles.resetDot} aria-hidden="true" />
@@ -136,14 +139,11 @@ export const QuotaAccountRow = forwardRef<HTMLElement, QuotaAccountRowProps>(
             type="button"
             className={styles.refresh}
             onClick={props.onRefresh}
-            disabled={isQuotaRefreshDisabled(canRefresh, loading, resetting)}
+            disabled={isQuotaRefreshDisabled(canRefresh, loading, busy)}
             title={t('auth_files.quota_refresh_hint')}
             aria-label={t('auth_files.quota_refresh_single')}
           >
-            <IconRefreshCw
-              size={15}
-              className={loading || resetting ? styles.spinning : undefined}
-            />
+            <IconRefreshCw size={15} className={loading || busy ? styles.spinning : undefined} />
           </button>
         </div>
       </article>

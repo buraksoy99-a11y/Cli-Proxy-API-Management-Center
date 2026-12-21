@@ -27,7 +27,7 @@
   }
 
   strong {
-    color: var(--tank-low);
+    color: var(--tank-low-text);
     font-weight: 600;
   }
 }
@@ -37,4 +37,26 @@
   padding: 10px 12px;
   border-radius: 10px;
   background: color-mix(in srgb, var(--tank-mid) 16%, transparent);
+}
+
+/* The dialog's confirm button: same violet pill as the button that opened it.
+   Doubled class so it wins over the global .btn rules whatever the load order. */
+.confirm.confirm {
+  @include tank-tokens;
+  min-height: 44px;
+  padding: 0 20px;
+  border-color: transparent;
+  border-radius: 999px;
+  background: var(--tank-token);
+  color: var(--tank-token-ink);
+
+  &:hover {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--tank-token) 88%, var(--tank-ink));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--tank-focus);
+    outline-offset: 2px;
+  }
 }

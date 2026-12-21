@@ -33,7 +33,12 @@ import {
   isDisabledAuthFile,
 } from '@/utils/quota';
 import { normalizeAuthIndex } from '@/utils/authIndex';
-import { createSpendLedger, ResetOutcomeUnknownError, sendSpend } from '../../spendRequest';
+import {
+  ResetOutcomeUnknownError,
+  ResetRefusedError,
+  sendSpend,
+  type SpendRequest,
+} from '../../spendRequest';
 import type { QuotaProviderData } from '../types';
 
 export type ClaudeQuotaData = {
@@ -397,15 +402,14 @@ const parseJsonObject = (body: unknown, bodyText?: string): Record<string, unkno
   return source && typeof source === 'object' ? (source as Record<string, unknown>) : null;
 };
 
-const claudeSpends = createSpendLedger<{ grantId: string; orgId: string }>();
-
 /** When each account was last reset from this panel, by auth index. */
 const claudeResetAt = new Map<string, number>();
 
 /** Picks the grant to spend. Read right before spending so a stale card never picks an old id. */
 const prepareClaudeSpend = async (
   authIndex: string,
-  t: TFunction
+  t: TFunction,
+  assertMaySpend: () => void
 ): Promise<{ grantId: string; orgId: string }> => {
   const usageResult = await apiCallApi.request({
     authIndex,
@@ -413,6 +417,7 @@ const prepareClaudeSpend = async (
     url: CLAUDE_USAGE_URL,
     header: { ...CLAUDE_REQUEST_HEADERS },
   });
+  assertMaySpend();
   if (usageResult.statusCode < 200 || usageResult.statusCode >= 300) {
     throw createStatusError(getApiCallErrorMessage(usageResult), usageResult.statusCode);
   }
@@ -420,8 +425,14 @@ const prepareClaudeSpend = async (
     parseClaudeUsagePayload(usageResult.body ?? usageResult.bodyText)?.cedar_ember
   );
   if (!grants?.nextGrantId || !canResetClaudeQuota({ resetGrants: grants })) {
-    throw new Error(
-      t(grants?.needsLimit ? 'claude_quota.reset_not_limited' : 'claude_quota.reset_unavailable')
+    throw new ResetRefusedError(
+      t(
+        !grants?.nextGrantId
+          ? 'claude_quota.reset_none_left'
+          : grants.needsLimit
+            ? 'claude_quota.reset_not_limited'
+            : 'claude_quota.reset_cooldown'
+      )
     );
   }
 
@@ -438,7 +449,7 @@ const prepareClaudeSpend = async (
     parseClaudeProfilePayload(profileResult.body ?? profileResult.bodyText)?.organization?.uuid
   );
   if (!orgId) {
-    throw new Error(t('claude_quota.reset_missing_org'));
+    throw new ResetRefusedError(t('claude_quota.reset_missing_org'));
   }
   return { grantId: grants.nextGrantId, orgId };
 };
@@ -446,54 +457,55 @@ const prepareClaudeSpend = async (
 /** Answers that prove nothing was spent, with the text to show for each. */
 const CLAUDE_SPEND_REFUSALS = new Map([
   ['not_limited', 'claude_quota.reset_not_limited'],
-  ['cooldown', 'claude_quota.reset_unavailable'],
-  ['ineligible', 'claude_quota.reset_unavailable'],
+  ['cooldown', 'claude_quota.reset_cooldown'],
+  ['ineligible', 'claude_quota.reset_ineligible'],
   ['unavailable', 'claude_quota.reset_unavailable'],
 ]);
 
-const spendClaudeReset = async (file: AuthFileItem, t: TFunction): Promise<void> => {
+const spendClaudeReset = async (
+  file: AuthFileItem,
+  t: TFunction,
+  { requestId, assertMaySpend }: SpendRequest
+): Promise<void> => {
   const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
   if (!authIndex) {
-    throw new Error(t('claude_quota.missing_auth_index'));
+    throw new ResetRefusedError(t('claude_quota.missing_auth_index'));
   }
+  const { grantId, orgId } = await prepareClaudeSpend(authIndex, t, assertMaySpend);
 
-  const replay = claudeSpends.pending(authIndex);
-  const request = replay ?? claudeSpends.open(authIndex, await prepareClaudeSpend(authIndex, t));
-
-  // Refusing a replay says nothing about the first, unanswered request.
-  const refuse = (message: string) => {
-    claudeSpends.settle(authIndex);
-    return replay ? new ResetOutcomeUnknownError(message) : new Error(message);
-  };
-
-  const { result, refused } = await sendSpend(
+  // Nothing may be awaited between this check and the request.
+  assertMaySpend();
+  const result = await sendSpend(
     () =>
       apiCallApi.request({
         authIndex,
         method: 'POST',
-        url: CLAUDE_RESET_RATE_LIMITS_URL.replace('{org_id}', encodeURIComponent(request.orgId)),
+        url: CLAUDE_RESET_RATE_LIMITS_URL.replace('{org_id}', encodeURIComponent(orgId)),
         header: { ...CLAUDE_REQUEST_HEADERS },
         data: JSON.stringify({
           program: CLAUDE_RESET_GRANT_PROGRAM,
-          grant_id: request.grantId,
-          request_id: request.requestId,
+          grant_id: grantId,
+          request_id: requestId,
         }),
       }),
     getApiCallErrorMessage
   );
-  if (refused !== null) throw refuse(refused);
 
   // A 200 is not enough: Anthropic says in `result` what actually happened.
   const code = normalizeStringValue(parseJsonObject(result.body, result.bodyText)?.result);
   if (code === 'reset' || code === 'already_used') {
-    claudeSpends.settle(authIndex);
     claudeResetAt.set(authIndex, Date.now());
     return;
   }
   const refusal = CLAUDE_SPEND_REFUSALS.get(code ?? '');
-  if (refusal) throw refuse(t(refusal));
-  throw new ResetOutcomeUnknownError(code ?? t('common.unknown_error'));
+  if (refusal) throw new ResetRefusedError(t(refusal));
+  throw new ResetOutcomeUnknownError(code ?? '', true);
 };
+
+/** Null when the numbers came from headers, which say nothing about resets. */
+const countClaudeResets = (
+  quota: Pick<ClaudeQuotaState, 'resetGrants' | 'resetsUnknown'>
+): number | null => (quota.resetsUnknown ? null : (quota.resetGrants?.availableCount ?? 0));
 
 export const CLAUDE_CONFIG: QuotaProviderData<ClaudeQuotaState, ClaudeQuotaData> = {
   type: 'claude',
@@ -502,6 +514,7 @@ export const CLAUDE_CONFIG: QuotaProviderData<ClaudeQuotaState, ClaudeQuotaData>
   fetchQuota: fetchClaudeQuota,
   spendReset: spendClaudeReset,
   canResetQuota: (quota) => canResetClaudeQuota(quota),
+  countResets: countClaudeResets,
   storeSelector: (state) => state.claudeQuota,
   storeSetter: 'setClaudeQuota',
   buildLoadingState: () => ({ status: 'loading', windows: [] }),

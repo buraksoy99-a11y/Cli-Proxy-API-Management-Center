@@ -41,10 +41,15 @@
     margin: 0;
     max-width: 68ch;
   }
+
+  &[data-calm] {
+    background: color-mix(in srgb, var(--tank-token) 12%, transparent);
+  }
 }
 
 .notice .detail {
-  color: var(--text-secondary);
+  // --text-secondary drops below 4.5:1 on the red tint in the light theme.
+  color: color-mix(in srgb, var(--text-primary) 78%, transparent);
   font-size: 12.5px;
   overflow-wrap: anywhere;
 }

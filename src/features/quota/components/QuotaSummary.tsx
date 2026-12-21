@@ -25,20 +25,17 @@ function headline(
 ) {
   if (listLoading && summary.total === 0) return t('quota_tank.headline_loading');
   if (summary.total === 0) return t('quota_tank.headline_empty');
-  const loaded = summary.working + summary.resting + summary.blocked;
-  if (loaded === 0) {
+  if (summary.working + summary.stopped === 0) {
     return summary.pending > 0 ? t('quota_tank.headline_loading') : t('quota_tank.headline_idle');
   }
-  if (summary.blocked > 0) {
-    const stopped = summary.resting + summary.blocked;
-    return summary.working === 0
-      ? t('quota_tank.headline_all_stopped', { count: stopped })
-      : t('quota_tank.headline_stopped', { count: summary.working, stopped });
+  if (summary.stopped === 0) return t('quota_tank.headline_working', { count: summary.working });
+  if (summary.working > 0) {
+    return t('quota_tank.headline_stopped', { count: summary.working, stopped: summary.stopped });
   }
-  if (summary.working === 0)
-    return t('quota_tank.headline_all_resting', { count: summary.resting });
-  if (summary.resting === 0) return t('quota_tank.headline_working', { count: summary.working });
-  return t('quota_tank.headline_mixed', { count: summary.working, resting: summary.resting });
+  // "All" is only true once every account has been read.
+  return summary.stopped === summary.total
+    ? t('quota_tank.headline_all_stopped', { count: summary.stopped })
+    : t('quota_tank.headline_only_stopped', { count: summary.stopped });
 }
 
 export function QuotaSummary({
@@ -60,7 +57,7 @@ export function QuotaSummary({
               <Trans
                 i18nKey="quota_tank.next_refill"
                 values={{
-                  name: summary.next.shortName,
+                  name: `${getTypeLabel(t, summary.next.provider)} ${summary.next.shortName}`,
                   time: formatTankDuration(t, summary.next.atMs - nowMs),
                 }}
                 components={[

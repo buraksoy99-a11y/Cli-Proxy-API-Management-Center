@@ -1,57 +1,83 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import i18n from '@/i18n';
 import { CLAUDE_CONFIG } from '@/features/quota/providers/claude/data';
 import { CODEX_CONFIG } from '@/features/quota/providers/codex/data';
-import { isSpendBlocked, useResetStore, type ResetSteps } from '@/features/quota/resetFlow';
-import {
-  createSpendLedger,
-  ResetOutcomeUnknownError,
-  SPEND_REPLAY_MS,
-} from '@/features/quota/spendRequest';
+import { useResetStore, type ResetSteps } from '@/features/quota/resetFlow';
+import { useSpendGuard, type AccountRead } from '@/features/quota/spendGuard';
+import { ResetOutcomeUnknownError, ResetRefusedError } from '@/features/quota/spendRequest';
 import { authFilesApi } from '@/services/api/authFiles';
 import { apiClient } from '@/services/api/client';
 import { useQuotaStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
+import { installMemoryStorage } from './helpers/memoryStorage';
 
 const KEY = 'claude:a.json';
+const RECORD = 'cpamc-reset:v1:test|claude:a.json';
+const memory = installMemoryStorage();
+afterAll(memory.restore);
 const store = () => useResetStore.getState();
 const entry = () => store().entries[KEY];
+/** An account whose quota was read just now, so earlier attempts are settled. */
+const freshRead = (): AccountRead => ({
+  startedAt: Date.now() + 1,
+  resetsLeft: 2,
+  lock: { at: Date.now() + 1, held: true },
+});
 const steps = (overrides: Partial<ResetSteps> = {}) => {
   const calls: string[] = [];
-  const all = {
-    spend: mock(async () => {
-      calls.push('spend');
-    }),
-    unlock: mock(async () => {
-      calls.push('unlock');
-    }),
+  const step = (name: string) =>
+    mock(async () => {
+      calls.push(name);
+    });
+  const all: ResetSteps = {
+    recordKey: RECORD,
+    read: freshRead,
+    spend: step('spend'),
+    unlock: step('unlock'),
+    lockHeld: async () => false,
+    refreshList: async () => {},
+    dropReads: () => {},
+    reread: async () => {
+      calls.push('reread');
+    },
     isCurrent: () => true,
     ...overrides,
   };
   return { ...all, calls };
 };
 
-beforeEach(() => store().clear());
+beforeEach(() => {
+  store().clear();
+  memory.storage.clear();
+  useSpendGuard.setState({ records: {} });
+});
 
 describe('reset flow', () => {
-  test('spends exactly once, then clears the proxy lock', async () => {
+  test('spends exactly once, clears the lock, then reads the account again', async () => {
     const s = steps();
-    expect(await store().run(KEY, 'spend', s)).toEqual({ kind: 'done', spent: true });
-    expect(s.calls).toEqual(['spend', 'unlock']);
+    expect(await store().run(KEY, 'spend', s)).toEqual({
+      kind: 'done',
+      spent: true,
+      lock: 'clear',
+    });
+    expect(s.calls).toEqual(['spend', 'unlock', 'reread']);
     expect(entry()).toBeUndefined();
   });
 
   test('never touches the lock after a failed or unanswered spend', async () => {
-    for (const [error, kind] of [
-      [new Error('no'), 'spend_failed'],
-      [new ResetOutcomeUnknownError('timeout'), 'spend_unknown'],
+    for (const [error, expected] of [
+      [new Error('no'), { kind: 'not_spent', reason: 'failed', message: 'no' }],
+      [new ResetRefusedError('wait'), { kind: 'not_spent', reason: 'refused', message: 'wait' }],
+      [new ResetOutcomeUnknownError('timeout', false), { kind: 'unclear' }],
     ] as const) {
       store().clear();
+      memory.storage.clear();
+      useSpendGuard.setState({ records: {} });
       const s = steps({ spend: () => Promise.reject(error) });
-      expect((await store().run(KEY, 'spend', s))?.kind).toBe(kind);
+      expect(await store().run(KEY, 'spend', s)).toEqual(expected);
       expect(s.unlock).not.toHaveBeenCalled();
-      expect(entry()?.outcome?.kind).toBe(kind);
-      expect(isSpendBlocked(entry())).toBe(false);
+      // Whatever the answer, the numbers on screen are read again.
+      expect(s.calls).toEqual(['reread']);
     }
   });
 
@@ -66,9 +92,8 @@ describe('reset flow', () => {
 
     // A second spend is refused outright while the lock is outstanding.
     const again = steps();
-    expect(isSpendBlocked(entry())).toBe(true);
-    expect(await store().run(KEY, 'spend', again)).toBeNull();
-    expect(again.calls).toEqual([]);
+    expect(await store().run(KEY, 'spend', again)).toMatchObject({ reason: 'changed' });
+    expect(again.calls).not.toContain('spend');
 
     // A retry that fails again still remembers that the reset was spent.
     const retry = steps({ unlock: () => Promise.reject(new Error('still')) });
@@ -79,14 +104,14 @@ describe('reset flow', () => {
     expect(retry.spend).not.toHaveBeenCalled();
 
     const last = steps();
-    expect(await store().run(KEY, 'unlock', last)).toEqual({ kind: 'done', spent: true });
+    expect(await store().run(KEY, 'unlock', last)).toMatchObject({ kind: 'done', spent: true });
     expect(last.calls).toEqual(['unlock']);
     expect(entry()).toBeUndefined();
   });
 
   test('unlocking alone never spends', async () => {
     const s = steps();
-    expect(await store().run(KEY, 'unlock', s)).toEqual({ kind: 'done', spent: false });
+    expect(await store().run(KEY, 'unlock', s)).toMatchObject({ kind: 'done', spent: false });
     expect(s.calls).toEqual(['unlock']);
   });
 
@@ -97,6 +122,7 @@ describe('reset flow', () => {
     expect(entry()?.phase).toBe('spending');
     expect(await store().run(KEY, 'spend', s)).toBeNull();
     expect(await store().run(KEY, 'unlock', s)).toBeNull();
+    while (!(s.spend as ReturnType<typeof mock>).mock.calls.length) await Bun.sleep(5);
     finish();
     await first;
     expect(s.spend).toHaveBeenCalledTimes(1);
@@ -115,19 +141,32 @@ describe('reset flow', () => {
     useQuotaStore.getState().clearQuotaCache();
     expect(entry()).toBeUndefined();
   });
-});
 
-describe('spend ledger', () => {
-  test('replays an unanswered request with the same id until it expires', () => {
-    let now = 0;
-    const ledger = createSpendLedger<object>(() => now);
-    const { requestId } = ledger.open('a', {});
-    expect(ledger.pending('a')?.requestId).toBe(requestId);
-    now = SPEND_REPLAY_MS;
-    expect(ledger.pending('a')).toBeUndefined();
-    ledger.open('a', {});
-    ledger.settle('a');
-    expect(ledger.pending('a')).toBeUndefined();
+  test('an old session finishing leaves the new session its own entry', async () => {
+    let endOld = () => {};
+    let endNew = () => {};
+    let current = true;
+    const old = store().run(
+      KEY,
+      'unlock',
+      steps({
+        unlock: () => new Promise<void>((resolve) => (endOld = resolve)),
+        isCurrent: () => current,
+      })
+    );
+    useQuotaStore.getState().clearQuotaCache();
+    current = false;
+    const fresh = store().run(
+      KEY,
+      'unlock',
+      steps({ unlock: () => new Promise<void>((resolve) => (endNew = resolve)) })
+    );
+    endOld();
+    expect(await old).toEqual({ kind: 'stale' });
+    expect(entry()?.phase).toBe('unlocking');
+    endNew();
+    expect((await fresh)?.kind).toBe('done');
+    expect(entry()).toBeUndefined();
   });
 });
 
@@ -182,6 +221,7 @@ function mockUpstream(answerSpend: () => unknown) {
 
 let serial = 0;
 const freshFile = (): AuthFileItem => ({ name: 'a.json', auth_index: `idx-${++serial}` });
+const REQUEST = { requestId: 'id', assertMaySpend: () => {} };
 const outcomeOf = (run: Promise<void>) =>
   run.then(
     () => 'spent',
@@ -209,10 +249,13 @@ describe.each([
       [reply({}, 502), 'unknown'],
       [new Error('timeout'), 'unknown'],
       [Object.assign(new Error('bad request'), { status: 400 }), 'refused'],
+      // Not proof: the request may have been carried out all the same.
+      [Object.assign(new Error('conflict'), { status: 409 }), 'unknown'],
+      [reply({}, 408), 'unknown'],
     ] as const) {
       const upstream = mockUpstream(() => answer);
       try {
-        expect(await outcomeOf(spend(freshFile(), i18n.t))).toBe(expected);
+        expect(await outcomeOf(spend(freshFile(), i18n.t, REQUEST))).toBe(expected);
         expect(upstream.spends).toHaveLength(1);
       } finally {
         upstream.restore();
@@ -220,27 +263,19 @@ describe.each([
     }
   });
 
-  test('trying again after no answer replays the same request id', async () => {
-    const answers: unknown[] = [new Error('timeout'), reply({ [field]: already })];
-    const upstream = mockUpstream(() => answers.shift());
-    const file = freshFile();
+  test('sends the id it was given and asks for permission right before', async () => {
+    const order: string[] = [];
+    const upstream = mockUpstream(() => {
+      order.push('sent');
+      return reply({ [field]: 'reset' });
+    });
     try {
-      expect(await outcomeOf(spend(file, i18n.t))).toBe('unknown');
-      expect(await outcomeOf(spend(file, i18n.t))).toBe('spent');
-      expect(upstream.spends[0][idField]).toBeString();
-      expect(upstream.spends[1]).toEqual(upstream.spends[0]);
-    } finally {
-      upstream.restore();
-    }
-  });
-
-  test('a refused replay stays unclear: the first request may have gone through', async () => {
-    const answers: unknown[] = [new Error('timeout'), reply({ [field]: refusal })];
-    const upstream = mockUpstream(() => answers.shift());
-    const file = freshFile();
-    try {
-      await outcomeOf(spend(file, i18n.t));
-      expect(await outcomeOf(spend(file, i18n.t))).toBe('unknown');
+      await spend(freshFile(), i18n.t, {
+        requestId: 'id-1',
+        assertMaySpend: () => void order.push('asked'),
+      });
+      expect(upstream.spends[0][idField]).toBe('id-1');
+      expect(order.slice(-2)).toEqual(['asked', 'sent']);
     } finally {
       upstream.restore();
     }
@@ -254,7 +289,7 @@ test('after a Claude reset, header numbers from before it are not shown as curre
     signals: { 'anthropic-ratelimit-unified-5h-utilization': '1' },
   };
   const spent = mockUpstream(() => reply({ result: 'reset' }));
-  await CLAUDE_CONFIG.spendReset!(file, i18n.t);
+  await CLAUDE_CONFIG.spendReset!(file, i18n.t, REQUEST);
   spent.restore();
 
   const limited = spyOn(apiClient, 'post').mockResolvedValue(reply({ error: 'slow down' }, 429));
