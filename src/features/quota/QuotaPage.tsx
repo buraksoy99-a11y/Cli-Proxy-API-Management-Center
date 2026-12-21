@@ -53,12 +53,11 @@ import {
 import { readLocks } from './locks';
 import { buildRescueModel, type RescueAccount } from './rescueModel';
 import { resetKeyOf, useResetStore } from './resetFlow';
-import { recordKeyOf } from './resetActions';
 import { spendGuard } from './spendGuard';
 import { nextRecoveryMs } from './resetSchedule';
 import { buildFarmSummary, buildForecastEvents, buildTankModel, type TankModel } from './tankModel';
 import { useQuotaAutoLoad } from './hooks/useQuotaAutoLoad';
-import { QUOTA_ADAPTERS, getQuotaSetter, type QuotaCardState } from './providers';
+import { QUOTA_ADAPTERS, getQuotaSetter, recordKeyOf, type QuotaCardState } from './providers';
 import type { QuotaProviderType } from './providers/types';
 import { useDevinQuotaAutoLoad } from './providers/devin/useDevinQuotaAutoLoad';
 import { useQuotaActions } from './hooks/useQuotaActions';

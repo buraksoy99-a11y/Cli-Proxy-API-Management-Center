@@ -444,7 +444,7 @@
     "hint_blocked": "Reset ya da kilit kaldırma bunu çözmez. Süre dolunca hesap kendiliğinden yeniden denenir.",
     "busy_checking": "Güncel durum okunuyor…",
     "wait_spent": "Reset kullanıldı ama kalan reset sayısı henüz okunamadı. Okunana kadar bu hesapta yeni reset kullanılamaz.",
-    "wait_unclear": "Net bir yanıt gelmedi, resetin kullanılıp kullanılmadığı belli değil. Kalan reset sayısı okunana kadar bu hesapta yeni reset kullanılamaz. Bu yaklaşık 1 dakika sürebilir.",
+    "wait_unclear": "Net bir yanıt gelmedi, resetin kullanılıp kullanılmadığı belli değil. Kalan reset sayısı okunana kadar bu hesapta yeni reset kullanılamaz. Bu 1-2 dakika sürebilir.",
     "resolved_spent": "Az önceki reset kullanılmış görünüyor. Kalan reset sayısı {{before}} iken şimdi {{left}}.",
     "resolved_not_spent": "Az önceki reset kullanılmamış görünüyor. Kalan reset sayısı hâlâ {{left}}. İstersen yeniden deneyebilirsin.",
     "resolved_count": "Az önceki resetin sonucu belli değil. Kalan reset sayısı şu an {{left}}.",

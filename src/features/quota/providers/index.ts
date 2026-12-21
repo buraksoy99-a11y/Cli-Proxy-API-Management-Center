@@ -7,8 +7,10 @@
 
 import type { ComponentType } from 'react';
 import type { TFunction } from 'i18next';
-import { useQuotaStore } from '@/stores';
+import { useAuthStore, useQuotaStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
+import { resetKeyOf } from '../resetFlow';
+import { spendGuard, spendRecordKey } from '../spendGuard';
 import type { SpendRequest } from '../spendRequest';
 import type { QuotaBodyProps } from '../types';
 import type { QuotaProviderType, QuotaStore } from './types';
@@ -32,8 +34,8 @@ export interface QuotaCardState {
   status: 'idle' | 'loading' | 'success' | 'error';
   error?: string;
   errorStatus?: number;
-  /** When the read behind a loaded state began. Older reads cannot settle a spend. */
-  readStartedAt?: number;
+  /** The last reset attempt that was over when the read behind a loaded state began. */
+  readAfter?: string | null;
 }
 
 export interface QuotaAdapter {
@@ -52,18 +54,24 @@ export interface QuotaAdapter {
   Body: ComponentType<QuotaBodyProps<QuotaCardState>>;
 }
 
-/** Stamps every successful state with the moment its read began, for all callers alike. */
+/** Where the spend guard keeps an account's attempt. */
+export const recordKeyOf = (apiBase: string, adapter: QuotaAdapter, file: AuthFileItem) =>
+  spendRecordKey(apiBase, resetKeyOf(adapter.type, file));
+
+/** Marks every successful state with the reset attempt it already counts, for all callers alike. */
 const adapt = (config: unknown, Body: unknown): QuotaAdapter => {
   const base = config as QuotaAdapter;
   return {
     ...base,
     fetchQuota: async (file, t) => {
-      const startedAt = Date.now();
-      return { data: await base.fetchQuota(file, t), startedAt };
+      const after = base.spendReset
+        ? await spendGuard.lastOver(recordKeyOf(useAuthStore.getState().apiBase, base, file))
+        : null;
+      return { data: await base.fetchQuota(file, t), after };
     },
     buildSuccessState: (read) => {
-      const { data, startedAt } = read as { data: unknown; startedAt: number };
-      return { ...base.buildSuccessState(data), readStartedAt: startedAt };
+      const { data, after } = read as { data: unknown; after: string | null };
+      return { ...base.buildSuccessState(data), readAfter: after };
     },
     Body: Body as QuotaAdapter['Body'],
   };

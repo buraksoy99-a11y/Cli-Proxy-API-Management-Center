@@ -22,10 +22,9 @@ import {
   useSpendStatus,
 } from '@/features/quota/hooks/useResetActions';
 import { readLocks, wholeLockKind } from '@/features/quota/locks';
-import { recordKeyOf } from '@/features/quota/resetActions';
 import { resetKeyOf, useResetStore } from '@/features/quota/resetFlow';
 import { spendGuard } from '@/features/quota/spendGuard';
-import { QUOTA_ADAPTERS, type QuotaCardState } from '@/features/quota/providers';
+import { QUOTA_ADAPTERS, recordKeyOf, type QuotaCardState } from '@/features/quota/providers';
 import styles from './AuthFileQuota.module.scss';
 
 /** 认证文件卡片外衣：紧凑额度样式绑定成类型化契约（缺键在模块初始化即抛）。 */

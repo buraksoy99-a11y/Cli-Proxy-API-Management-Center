@@ -12,15 +12,8 @@ import type { AuthFileItem } from '@/types';
 import { getQuotaDisplayName } from '@/utils/quota/identity';
 import { ResetConfirmBody } from '../components/ResetConfirmBody';
 import confirmStyles from '../components/ResetConfirmBody.module.scss';
-import type { QuotaAdapter, QuotaCardState } from '../providers';
-import {
-  canSpendReset,
-  quotaOf,
-  readAccount,
-  recordKeyOf,
-  resetsLeftOf,
-  runReset,
-} from '../resetActions';
+import { recordKeyOf, type QuotaAdapter, type QuotaCardState } from '../providers';
+import { canSpendReset, quotaOf, readAccount, resetsLeftOf, runReset } from '../resetActions';
 import { resetKeyOf, useResetStore, type ResetMode, type ResetOutcome } from '../resetFlow';
 import { isSpendBlocked, spendNoteOf, useSpendGuard, type SpendNote } from '../spendGuard';
 
@@ -155,7 +148,7 @@ export function useSpendStatus() {
     (file: AuthFileItem, adapter: QuotaAdapter, quota: QuotaCardState | undefined): SpendStatus => {
       const record = records[recordKeyOf(apiBase, adapter, file)];
       if (!record) return { blocked: false, note: null };
-      const read = readAccount(adapter, file, quota);
+      const read = readAccount(adapter, quota);
       return { blocked: isSpendBlocked(record, read), note: spendNoteOf(record, read) };
     },
     [apiBase, records]
@@ -169,32 +162,20 @@ export interface WaitingAccount {
 }
 
 /**
- * Checks an unanswered attempt once by itself, at the first moment the reset
- * count can tell what happened. Later checks are the user's.
+ * Checks an unanswered attempt once by itself, as soon as it is over and the
+ * reset count can tell what happened. Later checks are the user's.
  */
 export function useSettleUnclear(
   accounts: WaitingAccount[],
   recheck: (file: AuthFileItem, adapter: QuotaAdapter) => void
 ) {
-  /** Attempts first seen while still open; one that ended earlier is read on page load anyway. */
-  const due = useRef(new Set<string>());
+  /** Attempts seen while still open; one that ended earlier is read on page load anyway. */
+  const seenOpen = useRef(new Set<string>());
   useEffect(() => {
-    const timers = accounts.flatMap(({ file, adapter, note }) => {
-      if (note?.kind !== 'waiting') return [];
-      const id = `${resetKeyOf(adapter.type, file)}:${note.readableFrom}`;
-      const wait = note.readableFrom - Date.now();
-      if (wait > 0) due.current.add(id);
-      if (!due.current.has(id)) return [];
-      return [
-        window.setTimeout(
-          () => {
-            due.current.delete(id);
-            recheck(file, adapter);
-          },
-          Math.max(0, wait) + 50
-        ),
-      ];
-    });
-    return () => timers.forEach((timer) => window.clearTimeout(timer));
+    for (const { file, adapter, note } of accounts) {
+      if (note?.kind !== 'waiting') continue;
+      if (note.open) seenOpen.current.add(note.id);
+      else if (seenOpen.current.delete(note.id)) recheck(file, adapter);
+    }
   }, [accounts, recheck]);
 }

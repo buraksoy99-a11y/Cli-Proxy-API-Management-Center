@@ -1,33 +1,33 @@
 /**
- * The few parts of IndexedDB that spendLease uses, for bun:test, which has none.
- * Read-write transactions run strictly one after another, as in a browser.
+ * The few parts of IndexedDB that spendGuard uses, for bun:test, which has none.
+ * Transactions run strictly one after another, as read-write ones do in a browser.
  * `broken` makes opening fail, `silent` never answers.
  */
+type Row = { key: string };
+
 export function installMemoryIndexedDb() {
-  const data = new Map<string, unknown>();
-  const control = { broken: false, silent: false, clear: () => data.clear() };
+  const rows = new Map<string, Row>();
+  const control = { broken: false, silent: false };
   let queue: Promise<unknown> = Promise.resolve();
   const later = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   const transaction = () => {
     const steps: (() => void)[] = [];
+    const ask = (answer: () => unknown) => {
+      const request = { result: undefined as unknown, onsuccess: null as (() => void) | null };
+      steps.push(() => {
+        request.result = structuredClone(answer());
+        request.onsuccess?.();
+      });
+      return request;
+    };
     const tx = {
       oncomplete: null as (() => void) | null,
-      onabort: null as (() => void) | null,
-      onerror: null as (() => void) | null,
-      error: null,
       objectStore: () => ({
-        get(key: string) {
-          const request = { result: undefined as unknown, onsuccess: null as (() => void) | null };
-          steps.push(() => {
-            request.result = structuredClone(data.get(key));
-            request.onsuccess?.();
-          });
-          return request;
-        },
-        put: (value: unknown, key: string) =>
-          steps.push(() => void data.set(key, structuredClone(value))),
-        delete: (key: string) => steps.push(() => void data.delete(key)),
+        get: (key: string) => ask(() => rows.get(key)),
+        getAll: () => ask(() => [...rows.values()]),
+        put: (row: Row) => ask(() => void rows.set(row.key, structuredClone(row))),
+        delete: (key: string) => ask(() => void rows.delete(key)),
       }),
     };
     queue = queue.then(async () => {
@@ -43,9 +43,8 @@ export function installMemoryIndexedDb() {
 
   const open = () => {
     const request = {
-      result: { createObjectStore: () => {}, transaction, close: () => {} },
+      result: { transaction, close: () => {} },
       error: new Error('IndexedDB is off'),
-      onupgradeneeded: null as (() => void) | null,
       onsuccess: null as (() => void) | null,
       onerror: null as (() => void) | null,
     };
@@ -57,6 +56,7 @@ export function installMemoryIndexedDb() {
   const before = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
   Object.defineProperty(globalThis, 'indexedDB', { value: { open }, configurable: true });
   return {
+    rows,
     control,
     restore: () => {
       if (before) Object.defineProperty(globalThis, 'indexedDB', before);

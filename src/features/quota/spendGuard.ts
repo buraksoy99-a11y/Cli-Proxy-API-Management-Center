@@ -1,43 +1,36 @@
 /**
  * Spend guard: the memory that keeps a reset from being spent twice.
  *
- * Every attempt leaves one record per account in localStorage, written before
- * anything is sent, so it survives a reload and is shared by all tabs. While a
- * record is open, spending on that account is off. Nothing the user closes on
- * screen opens it again; only evidence does: a quota read that began after the
- * attempt was over and that states how many resets are left.
+ * Every attempt leaves one record per account in IndexedDB, written before
+ * anything is sent, so it survives a reload and is shared by all tabs. That
+ * record is the only truth: each change reads and writes it in one transaction,
+ * which the browser runs strictly one after another across tabs. (localStorage
+ * may lag between tabs, and Web Locks are missing on plain-http addresses.)
  *
- * Whether spending is blocked is always derived from the record and the current
- * quota, never stored. Which of several tabs may start an attempt is decided by
- * spendLease; the record then tells all of them how it went.
- * (tests/quotaSpendGuard.test.ts)
+ * While a record blocks, spending on that account is off. Nothing the user
+ * closes on screen opens it again; only a quota read that began after the
+ * attempt was over does, because only that one is sure to count it. No clock is
+ * compared for this: a read asks the store which attempt is over before it
+ * starts, and settles that attempt alone. (tests/quotaSpendGuard.test.ts)
  */
 
 import { create } from 'zustand';
-import { spendLease } from './spendLease';
 
-const PREFIX = 'cpamc-reset:v1:';
-
+const DATABASE = 'cpamc-spend';
+const STORE = 'attempts';
 /**
- * How long an unanswered request can still take effect. The proxy gives up on
- * the provider after 60 s, twice as long as the panel waits for the proxy.
+ * How long an unanswered request can still take effect: the panel gives up on
+ * the proxy after 30 s, the proxy on the provider 60 s after it was asked.
  */
-export const IN_FLIGHT_MS = 65_000;
-/** Lets what the previous holder of the lease wrote become visible here. */
-const SETTLE_MS = 60;
-/**
- * How long a failed unlock holds spending back when the proxy never says
- * whether the account is locked. Without an end, such an account would stay
- * blocked for good.
- */
-export const UNKNOWN_LOCK_MS = 10 * 60_000;
+export const IN_FLIGHT_MS = 95_000;
+/** A browser that does not answer by then counts as having no IndexedDB. */
+const PATIENCE_MS = 3_000;
 
 export interface SpendRecord {
+  key: string;
   id: string;
-  /** `sending` outlives its tab when that is closed or reloaded mid-request. */
-  state: 'sending' | 'unclear' | 'spent';
-  /** Quota reads begun before this moment prove nothing about the attempt. */
-  readableFrom: number;
+  /** `open`: may be on its way or still take effect. The other two are over. */
+  state: 'open' | 'unclear' | 'spent';
   /** Resets held before the attempt. */
   before: number | null;
   /** The reset was spent, but the account's lock is not known to be cleared. */
@@ -46,269 +39,208 @@ export interface SpendRecord {
   detail?: string;
   /** The user closed the message. Changes nothing about the block. */
   seen?: boolean;
+  /** While open: what comes back if nothing was spent after all. */
+  previous?: SpendRecord;
 }
 
 /** What the panel currently knows about an account. */
 export interface AccountRead {
-  /** When the shown quota was requested; null unless it loaded successfully. */
-  startedAt: number | null;
-  /** Null when the provider did not say. */
+  /** The attempt that was the last one over when the shown quota was requested. */
+  after: string | null;
+  /** Null when the provider did not say, or nothing is loaded. */
   resetsLeft: number | null;
-  /** Lock state from the account list; `held` is null when the proxy did not say. */
-  lock: { at: number; held: boolean | null };
 }
 
 export const spendRecordKey = (apiBase: string, accountKey: string) =>
-  `${PREFIX}${apiBase.replace(/\/+$/, '')}|${accountKey}`;
+  `${apiBase.replace(/\/+$/, '')}|${accountKey}`;
 
-const isAnswered = (record: SpendRecord, read: AccountRead) =>
-  read.startedAt !== null && read.startedAt >= record.readableFrom && read.resetsLeft !== null;
+const isCounted = (record: SpendRecord, read: AccountRead) =>
+  record.state !== 'open' && read.after === record.id && read.resetsLeft !== null;
 
-const owesUnlock = (record: SpendRecord, read: AccountRead) => {
-  if (!record.unlockOwed) return false;
-  const held = read.lock.at >= record.readableFrom ? read.lock.held : null;
-  if (held !== null) return held;
-  return read.startedAt === null || read.startedAt < record.readableFrom + UNKNOWN_LOCK_MS;
-};
-
-export const isSpendBlocked = (record: SpendRecord | undefined | null, read: AccountRead) =>
-  Boolean(record) && (!isAnswered(record!, read) || owesUnlock(record!, read));
+export const isSpendBlocked = (record: SpendRecord | undefined, read: AccountRead) =>
+  record !== undefined && (!isCounted(record, read) || record.unlockOwed);
 
 export type SpendNote =
   /** Spending is off until a current reset count arrives. */
-  | { kind: 'waiting'; spent: boolean; readableFrom: number; detail?: string }
+  | { kind: 'waiting'; id: string; open: boolean; spent: boolean; detail?: string }
   /** Spent, but the lock still has to go. `seen` = message closed, block still on. */
   | { kind: 'unlock_owed'; seen: boolean; detail?: string }
   /** An unclear attempt, now readable: the count tells what probably happened. */
   | { kind: 'resolved'; before: number | null; left: number };
 
-export function spendNoteOf(
-  record: SpendRecord | undefined | null,
-  read: AccountRead
-): SpendNote | null {
+export function spendNoteOf(record: SpendRecord | undefined, read: AccountRead): SpendNote | null {
   if (!record) return null;
-  if (!isAnswered(record, read)) {
-    return {
-      kind: 'waiting',
-      spent: record.state === 'spent',
-      readableFrom: record.readableFrom,
-      detail: record.detail,
-    };
+  const { id, state, detail, seen = false } = record;
+  if (!isCounted(record, read)) {
+    return { kind: 'waiting', id, open: state === 'open', spent: state === 'spent', detail };
   }
-  if (owesUnlock(record, read)) {
-    return { kind: 'unlock_owed', seen: record.seen === true, detail: record.detail };
-  }
-  if (record.state === 'spent' || record.seen) return null;
+  if (record.unlockOwed) return { kind: 'unlock_owed', seen, detail };
+  if (state === 'spent' || seen) return null;
   return { kind: 'resolved', before: record.before, left: read.resetsLeft as number };
 }
 
 /* ------------------------------------------------------------------ storage */
 
-const parseRecord = (raw: string | null): SpendRecord | null => {
-  if (raw === null) return null;
-  try {
-    const value = JSON.parse(raw) as Partial<SpendRecord> | null;
-    if (value && typeof value.id === 'string' && Number.isFinite(value.readableFrom)) {
-      return {
-        id: value.id,
-        state: value.state === 'spent' || value.state === 'sending' ? value.state : 'unclear',
-        readableFrom: value.readableFrom as number,
-        before: typeof value.before === 'number' ? value.before : null,
-        unlockOwed: value.unlockOwed === true,
-        ...(typeof value.detail === 'string' ? { detail: value.detail } : {}),
-        ...(value.seen === true ? { seen: true } : {}),
+/** Runs one transaction. Rejects when that fails or took too long to act on the result. */
+const transact = (mode: IDBTransactionMode, work: (store: IDBObjectStore) => void) => {
+  let timer: ReturnType<typeof setTimeout>;
+  return new Promise<void>((resolve, reject) => {
+    const started = performance.now();
+    const tooLate = () => reject(new Error('IndexedDB does not answer'));
+    timer = setTimeout(tooLate, PATIENCE_MS);
+    const opening = globalThis.indexedDB.open(DATABASE, 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore(STORE, { keyPath: 'key' });
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const transaction = opening.result.transaction(STORE, mode);
+      transaction.oncomplete = () => {
+        opening.result.close();
+        // A tab that was frozen meanwhile may get here before its timer does.
+        if (performance.now() - started > PATIENCE_MS) tooLate();
+        else resolve();
       };
-    }
-  } catch {
-    // Not JSON; readStored() replaces it.
-  }
-  return null;
-};
-
-const readStored = (key: string): SpendRecord | null => {
-  const raw = globalThis.localStorage.getItem(key);
-  if (raw === null) return null;
-  const record = parseRecord(raw);
-  const latest = Date.now() + IN_FLIGHT_MS;
-  if (record && record.readableFrom <= latest) return record;
-  // Damaged, or from a clock that ran ahead. Written back at once, so that a
-  // fresh count can settle it within the usual time.
-  const repaired: SpendRecord = record
-    ? { ...record, readableFrom: latest }
-    : {
-        id: 'unreadable',
-        state: 'unclear',
-        readableFrom: Date.now() + 1,
-        before: null,
-        unlockOwed: false,
+      transaction.onabort = () => {
+        opening.result.close();
+        reject(transaction.error);
       };
-  globalThis.localStorage.setItem(key, JSON.stringify(repaired));
-  return repaired;
+      work(transaction.objectStore(STORE));
+    };
+  }).finally(() => clearTimeout(timer));
 };
 
-const loadAll = (): Record<string, SpendRecord> => {
-  const records: Record<string, SpendRecord> = {};
-  try {
-    const storage = globalThis.localStorage;
-    for (let index = 0; index < storage.length; index += 1) {
-      const key = storage.key(index);
-      const record = key?.startsWith(PREFIX) ? readStored(key) : null;
-      if (key && record) records[key] = record;
-    }
-  } catch {
-    // No storage: claim() refuses to spend, so there is nothing to remember.
-  }
-  return records;
-};
-
-/** Mirror of the stored records for rendering. Decisions read the storage itself. */
+/** Copy of the records for rendering. Whether a reset may go out is decided in claim(). */
 export const useSpendGuard = create<{ records: Record<string, SpendRecord> }>(() => ({
-  records: loadAll(),
+  records: {},
 }));
 
-const mirror = (key: string, record: SpendRecord | null) =>
+const load = async () => {
+  const records: Record<string, SpendRecord> = {};
+  await transact('readonly', (store) => {
+    const request: IDBRequest<SpendRecord[]> = store.getAll();
+    request.onsuccess = () => request.result.forEach((record) => (records[record.key] = record));
+  });
+  useSpendGuard.setState({ records });
+};
+
+/** Tells the other tabs that something changed; they read the store themselves. */
+const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(DATABASE);
+const reload = () => void load().catch(() => {});
+if (channel) channel.onmessage = reload;
+reload();
+
+/** Replaces an account's record in one step; `next` returns undefined for none. */
+async function change(
+  key: string,
+  next: (record: SpendRecord | undefined) => SpendRecord | undefined
+) {
+  let result: SpendRecord | undefined;
+  await transact('readwrite', (store) => {
+    const request: IDBRequest<SpendRecord | undefined> = store.get(key);
+    request.onsuccess = () => {
+      result = next(request.result);
+      if (result) store.put(result);
+      else if (request.result) store.delete(key);
+    };
+  });
   useSpendGuard.setState((state) => {
     const records = { ...state.records };
-    if (record) records[key] = record;
+    if (result) records[key] = result;
     else delete records[key];
     return { records };
   });
-
-const store = (key: string, record: SpendRecord | null): boolean => {
-  mirror(key, record);
-  try {
-    if (record) globalThis.localStorage.setItem(key, JSON.stringify(record));
-    else globalThis.localStorage.removeItem(key);
-    return (readStored(key)?.id ?? null) === (record?.id ?? null);
-  } catch {
-    return false;
-  }
-};
-
-/** The stored record, or the last one seen here when storage was wiped or cannot be read. */
-const current = (key: string): SpendRecord | null => {
-  const seen = useSpendGuard.getState().records[key] ?? null;
-  try {
-    return readStored(key) ?? seen;
-  } catch {
-    return seen;
-  }
-};
-
-if (typeof globalThis.addEventListener === 'function') {
-  globalThis.addEventListener('storage', (event: StorageEvent) => {
-    // A wiped storage (key null) keeps what this tab knows: forgetting would unblock.
-    if (event.key?.startsWith(PREFIX)) mirror(event.key, parseRecord(event.newValue));
-  });
+  channel?.postMessage(null);
 }
 
-const createId = (): string => {
-  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
-    const value = Math.floor(Math.random() * 16);
-    return (char === 'x' ? value : (value & 0x3) | 0x8).toString(16);
-  });
-};
+/**
+ * Changes the record of one attempt; a newer attempt's is left alone. A failure
+ * is ignored: what could not be written keeps blocking, which is the safe side.
+ */
+const update = (key: string, id: string, next: (record: SpendRecord) => SpendRecord | undefined) =>
+  change(key, (record) => (record?.id === id ? next(record) : record)).catch(() => {});
 
-export type SpendClaim =
-  | { status: 'ok'; id: string; previous: SpendRecord | null }
-  /** Another attempt is open, here or in another tab. */
-  | { status: 'blocked' }
-  /** The attempt could not be written down, so it must not be made. */
-  | { status: 'no_storage' };
+const OVER = { state: 'unclear', previous: undefined } as const;
+
+/**
+ * An open attempt ends once some tab has watched it for the whole window. Timed
+ * by that tab, not by comparing times: a clock may be set, a timer only runs late.
+ */
+const watched = new Set<string>();
+useSpendGuard.subscribe(({ records }) => {
+  for (const { key, id, state } of Object.values(records)) {
+    if (state !== 'open' || watched.has(id)) continue;
+    watched.add(id);
+    setTimeout(
+      () =>
+        void update(key, id, (record) =>
+          record.state === 'open' ? { ...record, ...OVER } : record
+        ),
+      IN_FLIGHT_MS
+    );
+  }
+});
 
 export const spendGuard = {
-  isBlocked: (key: string, read: AccountRead) => isSpendBlocked(current(key), read),
-  /** The attempt whose reset was spent while its lock may still be there. */
-  owedUnlock: (key: string): string | null => {
-    const record = current(key);
-    return record?.unlockOwed ? record.id : null;
-  },
+  load,
 
   /**
-   * Takes the account's only spend slot. Must succeed before anything is sent,
-   * and be handed back with finish() once the outcome is written down.
+   * Takes the account's only spend slot; false when an attempt still blocks it.
+   * Rejects when that cannot be written down. Send right after it resolves.
    */
-  async claim(key: string, read: AccountRead): Promise<SpendClaim> {
-    if (isSpendBlocked(current(key), read)) return { status: 'blocked' };
-    const id = createId();
-    try {
-      if (!(await spendLease.take(key, id, IN_FLIGHT_MS))) return { status: 'blocked' };
-    } catch {
-      return { status: 'no_storage' };
-    }
-    // Alone now. Another tab may have finished an attempt a moment ago.
-    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
-    const previous = current(key);
-    if (isSpendBlocked(previous, read)) {
-      await spendLease.end(key, id);
-      return { status: 'blocked' };
-    }
-    const written = store(key, {
-      id,
-      state: 'sending',
-      readableFrom: Date.now() + IN_FLIGHT_MS,
-      before: read.resetsLeft,
-      unlockOwed: false,
+  async claim(key: string, id: string, read: AccountRead): Promise<boolean> {
+    let claimed = false;
+    await change(key, (record) => {
+      if (isSpendBlocked(record, read)) return record;
+      claimed = true;
+      return {
+        key,
+        id,
+        state: 'open',
+        before: read.resetsLeft,
+        unlockOwed: false,
+        previous: record,
+      };
     });
-    if (!written) {
-      mirror(key, previous);
-      await spendLease.end(key, id);
-      return { status: 'no_storage' };
-    }
-    return { status: 'ok', id, previous };
-  },
-
-  /** Restarts the in-flight window right before sending. False = this attempt lost its slot. */
-  async arm(key: string, id: string): Promise<boolean> {
-    if (!(await spendLease.renew(key, id, IN_FLIGHT_MS))) return false;
-    const record = current(key);
-    if (record?.id !== id) return false;
-    return store(key, { ...record, readableFrom: Date.now() + IN_FLIGHT_MS });
-  },
-
-  settleSpent(key: string, id: string) {
-    const record = current(key);
-    if (record?.id !== id) return;
-    store(key, { ...record, state: 'spent', readableFrom: Date.now(), unlockOwed: true });
-  },
-
-  settleUnclear(key: string, id: string, detail: string, answered: boolean) {
-    const record = current(key);
-    if (record?.id !== id) return;
-    store(key, {
-      ...record,
-      state: 'unclear',
-      detail,
-      // Unanswered: keep the window opened by arm(), the proxy may still be at it.
-      ...(answered ? { readableFrom: Date.now() } : {}),
-    });
+    return claimed;
   },
 
   /** Nothing was sent, or it was clearly refused: back to how things were. */
-  release(key: string, id: string, previous: SpendRecord | null) {
-    if (current(key)?.id === id) store(key, previous);
-  },
+  release: (key: string, id: string) =>
+    update(key, id, (record) => (record.state === 'open' ? record.previous : record)),
 
-  /** Hands the slot back. From here on the record alone decides. */
-  finish: (key: string, id: string) => spendLease.end(key, id),
+  settleSpent: (key: string, id: string) =>
+    update(key, id, (record) => ({ ...record, ...OVER, state: 'spent', unlockOwed: true })),
 
-  /**
-   * Notes how the unlock for one attempt went (`detail` = why it failed). An
-   * answer that arrives late must not touch the record of a newer attempt.
-   */
-  noteUnlock(key: string, id: string, detail: string | null) {
-    const record = current(key);
-    if (record?.id !== id || !record.unlockOwed) return;
-    store(
-      key,
-      detail === null ? { ...record, unlockOwed: false } : { ...record, detail, seen: false }
-    );
-  },
+  /** `over`: the provider itself answered, so nothing can take effect any more. */
+  settleUnclear: (key: string, id: string, detail: string, over: boolean) =>
+    update(key, id, (record) => ({ ...record, ...(over ? OVER : {}), detail })),
+
+  /** Notes how the unlock after an attempt went; null ends what is owed, for good. */
+  noteUnlock: (key: string, id: string, failure: string | null) =>
+    update(key, id, (record) =>
+      failure === null
+        ? { ...record, unlockOwed: false }
+        : { ...record, detail: failure, seen: false }
+    ),
 
   /** Closes the message only. */
-  markSeen(key: string) {
-    const record = current(key);
-    if (record) store(key, { ...record, seen: true });
+  async markSeen(key: string) {
+    const shown = useSpendGuard.getState().records[key];
+    if (shown) await update(key, shown.id, (record) => ({ ...record, seen: true }));
+  },
+
+  /** Must be asked before a quota read starts: the attempt whose effect it will show. */
+  async lastOver(key: string): Promise<string | null> {
+    let record: SpendRecord | undefined;
+    try {
+      await transact('readonly', (store) => {
+        const request: IDBRequest<SpendRecord | undefined> = store.get(key);
+        request.onsuccess = () => {
+          record = request.result;
+        };
+      });
+    } catch {
+      return null;
+    }
+    return (record?.state === 'open' ? record.previous : record)?.id ?? null;
   },
 };

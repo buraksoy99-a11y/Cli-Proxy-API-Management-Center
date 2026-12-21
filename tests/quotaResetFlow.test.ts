@@ -4,29 +4,27 @@ import { CLAUDE_CONFIG } from '@/features/quota/providers/claude/data';
 import { CODEX_CONFIG } from '@/features/quota/providers/codex/data';
 import { useResetStore, type ResetSteps } from '@/features/quota/resetFlow';
 import { useSpendGuard, type AccountRead } from '@/features/quota/spendGuard';
-import { ResetOutcomeUnknownError, ResetRefusedError } from '@/features/quota/spendRequest';
+import {
+  ResetOutcomeUnknownError,
+  ResetRefusedError,
+  type SpendRequest,
+} from '@/features/quota/spendRequest';
 import { authFilesApi } from '@/services/api/authFiles';
 import { apiClient } from '@/services/api/client';
 import { useQuotaStore } from '@/stores';
 import type { AuthFileItem } from '@/types';
 import { installMemoryIndexedDb } from './helpers/memoryIndexedDb';
-import { installMemoryStorage } from './helpers/memoryStorage';
 
 const KEY = 'claude:a.json';
-const RECORD = 'cpamc-reset:v1:test|claude:a.json';
-const memory = installMemoryStorage();
+const RECORD = 'test|claude:a.json';
 const database = installMemoryIndexedDb();
-afterAll(() => {
-  memory.restore();
-  database.restore();
-});
+afterAll(database.restore);
 const store = () => useResetStore.getState();
 const entry = () => store().entries[KEY];
-/** An account whose quota was read just now, so earlier attempts are settled. */
+/** An account whose quota was read just now, so earlier attempts are counted. */
 const freshRead = (): AccountRead => ({
-  startedAt: Date.now() + 1,
+  after: useSpendGuard.getState().records[RECORD]?.id ?? null,
   resetsLeft: 2,
-  lock: { at: Date.now() + 1, held: true },
 });
 const steps = (overrides: Partial<ResetSteps> = {}) => {
   const calls: string[] = [];
@@ -37,7 +35,10 @@ const steps = (overrides: Partial<ResetSteps> = {}) => {
   const all: ResetSteps = {
     recordKey: RECORD,
     read: freshRead,
-    spend: step('spend'),
+    spend: mock(async ({ claimSpend }: SpendRequest) => {
+      await claimSpend();
+      calls.push('spend');
+    }),
     unlock: step('unlock'),
     lockHeld: async () => false,
     refreshList: async () => {},
@@ -53,7 +54,7 @@ const steps = (overrides: Partial<ResetSteps> = {}) => {
 
 beforeEach(() => {
   store().clear();
-  memory.storage.clear();
+  database.rows.clear();
   useSpendGuard.setState({ records: {} });
 });
 
@@ -76,7 +77,7 @@ describe('reset flow', () => {
       [new ResetOutcomeUnknownError('timeout', false), { kind: 'unclear' }],
     ] as const) {
       store().clear();
-      memory.storage.clear();
+      database.rows.clear();
       useSpendGuard.setState({ records: {} });
       const s = steps({ spend: () => Promise.reject(error) });
       expect(await store().run(KEY, 'spend', s)).toEqual(expected);
@@ -87,7 +88,10 @@ describe('reset flow', () => {
   });
 
   test('reports a spent reset whose lock did not clear, and retries only the lock', async () => {
-    const failing = steps({ unlock: () => Promise.reject(new Error('502')) });
+    const failing = steps({
+      unlock: () => Promise.reject(new Error('502')),
+      lockHeld: async () => true,
+    });
     expect(await store().run(KEY, 'spend', failing)).toEqual({
       kind: 'lock_failed',
       spent: true,
@@ -101,7 +105,10 @@ describe('reset flow', () => {
     expect(again.calls).not.toContain('spend');
 
     // A retry that fails again still remembers that the reset was spent.
-    const retry = steps({ unlock: () => Promise.reject(new Error('still')) });
+    const retry = steps({
+      unlock: () => Promise.reject(new Error('still')),
+      lockHeld: async () => true,
+    });
     expect(await store().run(KEY, 'unlock', retry)).toMatchObject({
       kind: 'lock_failed',
       spent: true,
@@ -112,6 +119,16 @@ describe('reset flow', () => {
     expect(await store().run(KEY, 'unlock', last)).toMatchObject({ kind: 'done', spent: true });
     expect(last.calls).toEqual(['unlock']);
     expect(entry()).toBeUndefined();
+  });
+
+  test('an unlock that failed on paper but left no lock counts as done', async () => {
+    const s = steps({ unlock: () => Promise.reject(new Error('timeout')) });
+    expect(await store().run(KEY, 'spend', s)).toEqual({
+      kind: 'done',
+      spent: true,
+      lock: 'clear',
+    });
+    expect(database.rows.get(RECORD)).toMatchObject({ state: 'spent', unlockOwed: false });
   });
 
   test('unlocking alone never spends', async () => {
@@ -141,7 +158,11 @@ describe('reset flow', () => {
   });
 
   test('forgets outcomes when the panel connects elsewhere', async () => {
-    await store().run(KEY, 'unlock', steps({ unlock: () => Promise.reject(new Error('x')) }));
+    await store().run(
+      KEY,
+      'unlock',
+      steps({ unlock: () => Promise.reject(new Error('x')), lockHeld: async () => null })
+    );
     expect(entry()).toBeDefined();
     useQuotaStore.getState().clearQuotaCache();
     expect(entry()).toBeUndefined();
@@ -226,7 +247,7 @@ function mockUpstream(answerSpend: () => unknown) {
 
 let serial = 0;
 const freshFile = (): AuthFileItem => ({ name: 'a.json', auth_index: `idx-${++serial}` });
-const REQUEST = { requestId: 'id', assertMaySpend: async () => {} };
+const REQUEST = { requestId: 'id', claimSpend: async () => {} };
 const outcomeOf = (run: Promise<void>) =>
   run.then(
     () => 'spent',
@@ -277,7 +298,7 @@ describe.each([
     try {
       await spend(freshFile(), i18n.t, {
         requestId: 'id-1',
-        assertMaySpend: async () => void order.push('asked'),
+        claimSpend: async () => void order.push('asked'),
       });
       expect(upstream.spends[0][idField]).toBe('id-1');
       expect(order.slice(-2)).toEqual(['asked', 'sent']);

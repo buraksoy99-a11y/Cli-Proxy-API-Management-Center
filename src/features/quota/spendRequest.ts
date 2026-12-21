@@ -30,11 +30,11 @@ export interface SpendRequest {
   /** Fresh for every attempt; an attempt is never repeated under the same id. */
   requestId: string;
   /**
-   * Must be awaited after every other await and directly before the irreversible
-   * request. Rejects when it may no longer be sent: other connection, or another
-   * tab took over.
+   * Takes the account's only spend slot. Await it once, after every other await
+   * and directly before the irreversible request. Rejects when that must not be
+   * sent: other connection, or another attempt came first.
    */
-  assertMaySpend: () => Promise<void>;
+  claimSpend: () => Promise<void>;
 }
 
 interface SpendResponse {

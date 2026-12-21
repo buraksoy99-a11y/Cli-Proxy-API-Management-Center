@@ -2013,7 +2013,7 @@
     "hint_blocked": "Neither a reset nor unlocking fixes this. The account is tried again on its own when the time is up.",
     "busy_checking": "Reading the current state…",
     "wait_spent": "The reset was spent, but the number left could not be read yet. Until it is, no other reset can be spent on this account.",
-    "wait_unclear": "No clear answer came back, so the reset may or may not have been spent. No other reset can be spent on this account until the number left is read. This can take about a minute.",
+    "wait_unclear": "No clear answer came back, so the reset may or may not have been spent. No other reset can be spent on this account until the number left is read. This can take a minute or two.",
     "resolved_spent": "The last reset seems to have been spent. There were {{before}} left, now {{left}}.",
     "resolved_not_spent": "The last reset does not seem to have been spent. There are still {{left}} left. You can try again.",
     "resolved_count": "It is unclear what happened to the last reset. There are {{left}} left now.",

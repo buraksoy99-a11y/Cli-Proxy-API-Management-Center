@@ -8,7 +8,8 @@
  *
  * Rules this module owns (tested in tests/quotaResetFlow.test.ts):
  * - the lock is cleared after every confirmed spend, and never after a failed one;
- * - a failed clear is its own outcome, and retrying it only clears;
+ * - a failed clear is its own outcome unless the lock is gone anyway, and
+ *   retrying it only clears;
  * - whether a spend may start is decided by spendGuard, not by what is on screen;
  * - one operation per account at a time, and it reports only to its own session.
  */
@@ -18,7 +19,7 @@ import { useQuotaStore } from '@/stores/useQuotaStore';
 import type { AuthFileItem } from '@/types';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import type { QuotaProviderType } from './providers/types';
-import { spendGuard, type AccountRead, type SpendClaim } from './spendGuard';
+import { spendGuard, useSpendGuard, type AccountRead } from './spendGuard';
 import {
   messageOf,
   ResetOutcomeUnknownError,
@@ -103,54 +104,51 @@ const FIRST_PHASE: Record<ResetMode, ResetPhase> = {
   check: 'checking',
 };
 
+/** The providers want a UUID, and plain-http pages have no crypto.randomUUID. */
+const createId = (): string =>
+  globalThis.crypto?.randomUUID?.() ??
+  'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
+    const value = Math.floor(Math.random() * 16);
+    return (char === 'x' ? value : (value & 0x3) | 0x8).toString(16);
+  });
+
 type SpendResult =
   { kind: 'spent'; id: string } | Extract<ResetOutcome, { kind: 'not_spent' | 'unclear' }>;
 
 async function spendOnce(steps: ResetSteps): Promise<SpendResult> {
   const { recordKey } = steps;
-  const claim = await spendGuard.claim(recordKey, steps.read());
-  if (claim.status === 'blocked') return { kind: 'not_spent', reason: 'changed', message: '' };
-  if (claim.status === 'no_storage') {
-    return { kind: 'not_spent', reason: 'no_storage', message: '' };
-  }
-  try {
-    return await spendClaimed(steps, claim);
-  } finally {
-    await spendGuard.finish(recordKey, claim.id);
-  }
-}
-
-async function spendClaimed(
-  steps: ResetSteps,
-  { id, previous }: Extract<SpendClaim, { status: 'ok' }>
-): Promise<SpendResult> {
-  const { recordKey } = steps;
-  let lostSlot = false;
+  const id = createId();
+  const read = steps.read();
+  let stopped = null as 'changed' | 'no_storage' | null;
   // Numbers requested before the spend must not land after it.
   steps.dropReads();
   try {
     await steps.spend({
       requestId: id,
-      assertMaySpend: async () => {
-        const armed = await spendGuard.arm(recordKey, id);
-        lostSlot = !armed || !steps.isCurrent();
-        if (lostSlot) throw new Error('Spend cancelled before sending');
+      claimSpend: async () => {
+        try {
+          const claimed = steps.isCurrent() && (await spendGuard.claim(recordKey, id, read));
+          if (!claimed || !steps.isCurrent()) stopped = 'changed';
+        } catch {
+          stopped = 'no_storage';
+        }
+        if (stopped) throw new Error('Spend cancelled before sending');
       },
     });
   } catch (error) {
     if (error instanceof ResetOutcomeUnknownError) {
-      spendGuard.settleUnclear(recordKey, id, error.message, error.answered);
+      await spendGuard.settleUnclear(recordKey, id, error.message, error.answered);
       return { kind: 'unclear' };
     }
-    spendGuard.release(recordKey, id, previous);
-    if (lostSlot) return { kind: 'not_spent', reason: 'changed', message: '' };
+    await spendGuard.release(recordKey, id);
+    if (stopped) return { kind: 'not_spent', reason: stopped, message: '' };
     return {
       kind: 'not_spent',
       reason: error instanceof ResetRefusedError ? 'refused' : 'failed',
       message: messageOf(error),
     };
   }
-  spendGuard.settleSpent(recordKey, id);
+  await spendGuard.settleSpent(recordKey, id);
   return { kind: 'spent', id };
 }
 
@@ -171,7 +169,8 @@ async function execute(
   }
 
   // The attempt this unlock belongs to, if any.
-  let attempt = spendGuard.owedUnlock(steps.recordKey);
+  const record = useSpendGuard.getState().records[steps.recordKey];
+  let attempt = record?.unlockOwed ? record.id : null;
   if (mode === 'spend') {
     const result = await spendOnce(steps);
     if (!steps.isCurrent()) return { kind: 'stale' };
@@ -190,15 +189,25 @@ async function execute(
   } catch (error) {
     failure = messageOf(error);
   }
-  if (attempt !== null) spendGuard.noteUnlock(steps.recordKey, attempt, failure);
+  const note = async (result: string | null) => {
+    if (attempt !== null) await spendGuard.noteUnlock(steps.recordKey, attempt, result);
+  };
+  if (failure === null) await note(null);
   if (!steps.isCurrent()) return { kind: 'stale' };
 
   const [held] = await Promise.all([
-    failure === null ? steps.lockHeld() : null,
+    steps.lockHeld(),
     // The account stays blocked until these numbers are in.
     mode === 'spend' ? reread(false) : steps.refreshList(),
   ]);
-  if (failure !== null) return { kind: 'lock_failed', spent, message: failure };
+  if (!steps.isCurrent()) return { kind: 'stale' };
+  if (failure !== null) {
+    // The unlock stays owed while there is a lock. If the proxy cannot say, one
+    // failed retry ends it; otherwise the account could never spend again.
+    const owed = held === true || (held === null && mode === 'spend');
+    await note(owed ? failure : null);
+    if (held !== false) return { kind: 'lock_failed', spent, message: failure };
+  }
   return { kind: 'done', spent, lock: held === null ? 'unknown' : held ? 'held' : 'clear' };
 }
 

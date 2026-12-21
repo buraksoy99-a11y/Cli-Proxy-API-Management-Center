@@ -408,8 +408,7 @@ const claudeResetAt = new Map<string, number>();
 /** Picks the grant to spend. Read right before spending so a stale card never picks an old id. */
 const prepareClaudeSpend = async (
   authIndex: string,
-  t: TFunction,
-  assertMaySpend: () => Promise<void>
+  t: TFunction
 ): Promise<{ grantId: string; orgId: string }> => {
   const usageResult = await apiCallApi.request({
     authIndex,
@@ -417,7 +416,6 @@ const prepareClaudeSpend = async (
     url: CLAUDE_USAGE_URL,
     header: { ...CLAUDE_REQUEST_HEADERS },
   });
-  await assertMaySpend();
   if (usageResult.statusCode < 200 || usageResult.statusCode >= 300) {
     throw createStatusError(getApiCallErrorMessage(usageResult), usageResult.statusCode);
   }
@@ -465,16 +463,16 @@ const CLAUDE_SPEND_REFUSALS = new Map([
 const spendClaudeReset = async (
   file: AuthFileItem,
   t: TFunction,
-  { requestId, assertMaySpend }: SpendRequest
+  { requestId, claimSpend }: SpendRequest
 ): Promise<void> => {
   const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
   if (!authIndex) {
     throw new ResetRefusedError(t('claude_quota.missing_auth_index'));
   }
-  const { grantId, orgId } = await prepareClaudeSpend(authIndex, t, assertMaySpend);
+  const { grantId, orgId } = await prepareClaudeSpend(authIndex, t);
 
   // Nothing else may be awaited between this check and the request.
-  await assertMaySpend();
+  await claimSpend();
   const result = await sendSpend(
     () =>
       apiCallApi.request({

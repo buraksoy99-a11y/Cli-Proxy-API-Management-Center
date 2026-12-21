@@ -470,7 +470,7 @@ const CODEX_SPEND_REFUSALS = new Map([
 const spendCodexReset = async (
   file: AuthFileItem,
   t: TFunction,
-  { requestId, assertMaySpend }: SpendRequest
+  { requestId, claimSpend }: SpendRequest
 ): Promise<void> => {
   const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
   if (!authIndex) {
@@ -478,7 +478,7 @@ const spendCodexReset = async (
   }
 
   // Nothing else may be awaited between this check and the request.
-  await assertMaySpend();
+  await claimSpend();
   const result = await sendSpend(
     () =>
       apiCallApi.request({

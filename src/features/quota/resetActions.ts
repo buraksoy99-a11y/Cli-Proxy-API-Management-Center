@@ -17,9 +17,15 @@ import { normalizeAuthIndex } from '@/utils/authIndex';
 import { getStatusFromError } from '@/utils/quota';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
 import { isLockHeld } from './locks';
-import { getQuotaMap, getQuotaSetter, type QuotaAdapter, type QuotaCardState } from './providers';
+import {
+  getQuotaMap,
+  getQuotaSetter,
+  recordKeyOf,
+  type QuotaAdapter,
+  type QuotaCardState,
+} from './providers';
 import { resetKeyOf, useResetStore, type ResetMode, type ResetOutcome } from './resetFlow';
-import { spendGuard, spendRecordKey, type AccountRead } from './spendGuard';
+import { isSpendBlocked, useSpendGuard, type AccountRead } from './spendGuard';
 import { messageOf } from './spendRequest';
 
 export const quotaOf = (adapter: QuotaAdapter, file: AuthFileItem): QuotaCardState | undefined =>
@@ -29,23 +35,13 @@ export const quotaOf = (adapter: QuotaAdapter, file: AuthFileItem): QuotaCardSta
 export const resetsLeftOf = (adapter: QuotaAdapter, quota: QuotaCardState | undefined) =>
   quota?.status === 'success' ? (adapter.countResets?.(quota) ?? null) : null;
 
-export const recordKeyOf = (apiBase: string, adapter: QuotaAdapter, file: AuthFileItem) =>
-  spendRecordKey(apiBase, resetKeyOf(adapter.type, file));
-
-export function readAccount(
+export const readAccount = (
   adapter: QuotaAdapter,
-  file: AuthFileItem,
   quota: QuotaCardState | undefined
-): AccountRead {
-  return {
-    startedAt: quota?.status === 'success' ? (quota.readStartedAt ?? null) : null,
-    resetsLeft: resetsLeftOf(adapter, quota),
-    lock: {
-      at: file.cooldownSnapshot?.receivedAtMs ?? 0,
-      held: isLockHeld(file, Date.now()),
-    },
-  };
-}
+): AccountRead => ({
+  after: quota?.readAfter ?? null,
+  resetsLeft: resetsLeftOf(adapter, quota),
+});
 
 /** Whether a reset may be spent on the account right now, by everything the panel knows. */
 export const canSpendReset = (adapter: QuotaAdapter, file: AuthFileItem): boolean => {
@@ -54,9 +50,9 @@ export const canSpendReset = (adapter: QuotaAdapter, file: AuthFileItem): boolea
     Boolean(adapter.spendReset) &&
     quota?.status === 'success' &&
     Boolean(adapter.canResetQuota?.(quota)) &&
-    !spendGuard.isBlocked(
-      recordKeyOf(useAuthStore.getState().apiBase, adapter, file),
-      readAccount(adapter, file, quota)
+    !isSpendBlocked(
+      useSpendGuard.getState().records[recordKeyOf(useAuthStore.getState().apiBase, adapter, file)],
+      readAccount(adapter, quota)
     )
   );
 };
@@ -97,7 +93,7 @@ export async function runReset(
 
   return useResetStore.getState().run(resetKeyOf(adapter.type, file), mode, {
     recordKey: recordKeyOf(apiBase, adapter, file),
-    read: () => readAccount(adapter, file, quotaOf(adapter, file)),
+    read: () => readAccount(adapter, quotaOf(adapter, file)),
     spend: async (request) => {
       if (!adapter.spendReset) throw new Error('This provider has no resets');
       await adapter.spendReset(file, t, request);

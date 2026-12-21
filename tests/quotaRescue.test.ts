@@ -14,6 +14,7 @@ import { buildFarmSummary, buildTankModel } from '@/features/quota/tankModel';
 import type { AuthFileCooldown, AuthFileItem } from '@/types';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
+const WAITING = { kind: 'waiting', id: 'x', open: true, spent: false } as const;
 const H = 3_600_000;
 
 const lock = (model: string | null, reason = 'quota', seconds = 4320): AuthFileCooldown => ({
@@ -221,7 +222,7 @@ describe('rescue model', () => {
   });
 
   test('an open attempt takes the spend away and keeps the account listed', () => {
-    const note: SpendNote = { kind: 'waiting', spent: false, readableFrom: NOW };
+    const note: SpendNote = WAITING;
     const [row] = build([claude('a', { grants: 2, blocked: true, note })]).rows;
     expect(row).toMatchObject({ kind: 'notice', canSpend: false });
     const [owed] = build([
@@ -249,7 +250,7 @@ describe('rescue model', () => {
       hint: 'only_unlock_left',
     });
     // Nobody knows whether there is a lock, so nothing claims that unlocking is enough.
-    expect(unknown({ kind: 'waiting', spent: false, readableFrom: NOW })).toMatchObject({
+    expect(unknown(WAITING)).toMatchObject({
       canUnlock: true,
       primary: null,
       hint: null,
@@ -367,9 +368,7 @@ describe('rescue panel', () => {
 
   test('an unclear attempt can be checked again but not closed', () => {
     const waiting = renderNotice({
-      kind: 'waiting',
-      spent: false,
-      readableFrom: NOW,
+      ...WAITING,
       detail: '503 upstream unavailable',
     });
     expect(waiting).toContain('kullanılıp kullanılmadığı belli değil');
