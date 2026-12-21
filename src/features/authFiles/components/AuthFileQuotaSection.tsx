@@ -34,10 +34,12 @@ export type AuthFileQuotaSectionProps = {
   file: AuthFileItem;
   quotaType: QuotaProviderType;
   disableControls: boolean;
+  /** Re-reads the list, so the card stops showing a lock that is gone. */
+  onResetFinished?: () => void;
 };
 
 export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
-  const { file, quotaType, disableControls } = props;
+  const { file, quotaType, disableControls, onResetFinished } = props;
   const { t } = useTranslation();
   const showNotification = useNotificationStore((state) => state.showNotification);
   const adapter = QUOTA_ADAPTERS[quotaType];
@@ -48,6 +50,7 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
   const resettingQuota = Boolean(resetEntry?.phase);
   const { spendReset, unlock } = useResetActions({
     disabled: disableControls || isRuntimeOnlyAuthFile(file),
+    onFinished: onResetFinished,
   });
 
   const storedQuota = useQuotaStore((state) => {

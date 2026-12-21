@@ -362,6 +362,10 @@ export function AuthFilesPage() {
 
   useHeaderRefresh(handleHeaderRefresh);
 
+  const handleResetFinished = useCallback(() => {
+    void loadFiles({ background: true });
+  }, [loadFiles]);
+
   useEffect(() => {
     if (!isCurrentLayer) return;
     void loadFiles(initialLoadDoneRef.current ? { background: true } : undefined);
@@ -705,6 +709,7 @@ export function AuthFilesPage() {
                 onDelete={handleDelete}
                 onToggleStatus={handleStatusToggle}
                 onToggleSelect={toggleSelect}
+                onResetFinished={handleResetFinished}
               />
             ))}
           </div>

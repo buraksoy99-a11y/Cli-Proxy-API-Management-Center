@@ -55,6 +55,7 @@ export type AuthFileCardProps = {
   onDelete: (name: string) => void;
   onToggleStatus: (file: AuthFileItem, enabled: boolean) => void;
   onToggleSelect: (name: string) => void;
+  onResetFinished?: () => void;
 };
 
 export function AuthFileCard(props: AuthFileCardProps) {
@@ -78,6 +79,7 @@ export function AuthFileCard(props: AuthFileCardProps) {
     onDelete,
     onToggleStatus,
     onToggleSelect,
+    onResetFinished,
   } = props;
 
   const isRuntimeOnly = isRuntimeOnlyAuthFile(file);
@@ -231,7 +233,12 @@ export function AuthFileCard(props: AuthFileCardProps) {
       </div>
 
       {showQuotaLayout && quotaType && (
-        <AuthFileQuotaSection file={file} quotaType={quotaType} disableControls={disableControls} />
+        <AuthFileQuotaSection
+          file={file}
+          quotaType={quotaType}
+          disableControls={disableControls}
+          onResetFinished={onResetFinished}
+        />
       )}
 
       <footer className={styles.actions}>

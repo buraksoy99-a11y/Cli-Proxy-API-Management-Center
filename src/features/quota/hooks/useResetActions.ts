@@ -34,11 +34,13 @@ export interface UseResetActionsOptions {
   disabled: boolean;
   /** Re-reads the account list on screen; without it only this account is looked up. */
   reloadFiles?: () => Promise<AuthFileItem[] | null>;
+  /** Called after any outcome, for screens that re-read their own list. */
+  onFinished?: () => void;
 }
 
 const accountNameOf = (file: AuthFileItem) => file.email?.trim() || getQuotaDisplayName(file);
 
-export function useResetActions({ disabled, reloadFiles }: UseResetActionsOptions) {
+export function useResetActions({ disabled, reloadFiles, onFinished }: UseResetActionsOptions) {
   const { t } = useTranslation();
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
@@ -87,6 +89,7 @@ export function useResetActions({ disabled, reloadFiles }: UseResetActionsOption
       if (mode === 'spend' && outcome.kind !== 'spend_failed') {
         void rereadQuota(file, adapter, outcome.kind !== 'spend_unknown');
       }
+      onFinished?.();
       const files = reloadFiles
         ? await reloadFiles()
         : await authFilesApi.list({ name: file.name, authIndex: authIndex ?? undefined }).then(
@@ -121,7 +124,7 @@ export function useResetActions({ disabled, reloadFiles }: UseResetActionsOption
         showNotification(t(message, { name }), stillLocked ? 'warning' : 'success');
       }
     },
-    [reloadFiles, rereadQuota, showNotification, t]
+    [onFinished, reloadFiles, rereadQuota, showNotification, t]
   );
 
   const canAct = useCallback(
